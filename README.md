@@ -1,0 +1,82 @@
+# ROI Student Chemistry Bot (`@roi_student_bot`)
+
+A verified-student Chemistry exam practice Telegram bot built with **Node.js (Telegraf)**, hosted on **Railway**, with all private datasets (exam questions, authorized student roster, user accounts, and quiz progress logs) stored securely in **Supabase PostgreSQL** behind Row-Level Security (RLS).
+
+> **Note on Privacy & Data Separation:** This public repository contains **only the application logic, verification engine, PDF extractor, and automated tests**. No real student data, exam questions, or credentials are stored in GitHub — all private data lives in locked Supabase tables accessible solely via server-side secret keys on Railway.
+
+---
+
+## Architecture
+
+```
+Telegram Users
+      │
+      ▼
+Railway (Node.js / Telegraf Bot)  ◄── Auto-deploys logic from GitHub
+      │  (authenticated via SUPABASE_SECRET_KEY)
+      ▼
+Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
+  ├── public.roi_chem_questions   (Locked chemistry question bank)
+  ├── public.ttpu_roster          (Locked authorized student roster)
+  ├── public.roi_bot_users        (Verified Telegram accounts & daily quota)
+  └── public.roi_bot_progress     (Per-question answer history)
+```
+
+---
+
+## Key Features
+
+- **3-Step Student Verification:**
+  1. Own phone number verification via Telegram contact button (rejects forwarded contacts).
+  2. Strict exact **Student ID** check against the authorized roster.
+  3. Transliteration- and typo-tolerant **Full Name** verification (`src/verifier.js`):
+     - Supports Latin and Uzbek/Russian Cyrillic input.
+     - Normalizes common Uzbek/Russian transliteration variants (`KH`/`X`/`H`, `Q`/`K`, `DJ`/`ZH`/`J`, `-ayev`/`-aev`, apostrophe variants, Unicode accents, and patronymics).
+     - Uses Damerau-Levenshtein edit distance to accept small spelling typos while rejecting single-word guesses, mismatched names, and cross-student spoofing.
+  4. **1 Student ID per Telegram Account** lock (enforced at both application and PostgreSQL unique-index level).
+- **Channel Membership Gate:** Verifies membership in the required Telegram channel (`@study_with_Roi`) before starting quizzes.
+- **10 Questions / Day Quiz Engine (`src/quiz.js`):**
+  - Unbiased Fisher-Yates question sampling.
+  - Daily quota resets at `00:00 Asia/Tashkent` (`UTC+5`).
+  - Session- and index-scoped callback buttons (`ans_<sessionId>_<qIdx>_<optIdx>`) with inline markup cleanup so old buttons can never be double-clicked.
+- **Admin Commands:** `/users`, `/stats`, `/get_progress <user_id>` (strict numeric ID validation), and `/unlink <student_id>`.
+
+---
+
+## Project Structure
+
+```
+.
+├── bot.js                      # Main Telegraf bot & async Supabase/local bootstrap
+├── src/
+│   ├── verifier.js             # Strict ID + Cyrillic/transliteration/fuzzy name matcher
+│   ├── supabaseStore.js        # Locked Supabase loaders & async user/progress storage
+│   ├── storage.js              # Local atomic JSON storage (offline dev & unit tests)
+│   └── quiz.js                 # Fisher-Yates sampler & scoped callback session manager
+├── scripts/
+│   └── extract_students.py     # Repeatable multi-format PDF roster extractor
+├── data/
+│   ├── students.example.json   # Placeholder schema sample (real data in Supabase)
+│   └── questions.example.js    # Placeholder question sample (real data in Supabase)
+├── tests/
+│   └── bot.test.js             # Unit & mocked end-to-end tests (node --test)
+├── .env.example                # Required environment variables template
+└── LICENSE                     # All Rights Reserved
+```
+
+---
+
+## Running Locally & Testing
+
+```bash
+npm install
+npm test
+```
+
+For production deployment on Railway, configure the variables listed in `.env.example` (`BOT_TOKEN`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `REQUIRED_CHANNEL`, etc.) in Railway Service Variables.
+
+---
+
+## License
+
+Copyright (c) 2026 Muhammad Sulton Ruziboev. **All Rights Reserved.** See [LICENSE](./LICENSE).

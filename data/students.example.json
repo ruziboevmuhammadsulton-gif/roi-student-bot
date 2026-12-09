@@ -1,0 +1,30 @@
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "source_dir": "example",
+  "total_files": 1,
+  "total_students": 2,
+  "students": [
+    {
+      "student_id": "DEMO10001",
+      "full_name": "SAMPLE STUDENT ONE",
+      "surname": "SAMPLE",
+      "first_name": "STUDENT",
+      "patronymic": "ONE",
+      "group": "DEMO-26",
+      "faculty": "Sample Engineering",
+      "year": "1",
+      "source_file": "example.pdf"
+    },
+    {
+      "student_id": "DEMO10002",
+      "full_name": "ALIEV JASUR",
+      "surname": "ALIEV",
+      "first_name": "JASUR",
+      "patronymic": "",
+      "group": "DEMO-26",
+      "faculty": "Sample Engineering",
+      "year": "2",
+      "source_file": "example.pdf"
+    }
+  ]
+}

@@ -1,0 +1,717 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+const { Telegraf, Markup } = require('telegraf');
+const {
+  DEFAULT_STUDENTS_FILE,
+  loadStudents,
+  normalizeStudentId,
+  verifyStudent
+} = require('./src/verifier');
+const {
+  DEFAULT_TIMEZONE,
+  isValidNumericUserId,
+  createStorage
+} = require('./src/storage');
+const {
+  ANSWER_CALLBACK_REGEX,
+  parseAnswerCallbackData,
+  createSessionManager
+} = require('./src/quiz');
+const {
+  createSupabaseClient,
+  loadQuestionsFromSupabase,
+  loadStudentsFromSupabase,
+  createSupabaseStorage
+} = require('./src/supabaseStore');
+
+const BUNDLED_QUESTIONS_FILE = path.join(__dirname, 'data', 'questions.js');
+const FALLBACK_QUESTIONS_FILE = path.join(__dirname, '..', 'on comp', 'questions.js');
+const DEFAULT_QUESTIONS_FILE = fs.existsSync(BUNDLED_QUESTIONS_FILE)
+  ? BUNDLED_QUESTIONS_FILE
+  : FALLBACK_QUESTIONS_FILE;
+const VALID_MEMBER_STATUSES = ['creator', 'administrator', 'member', 'restricted'];
+
+function parseAdminIds(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map((x) => String(x).trim()).filter(Boolean);
+  return String(raw)
+    .split(',')
+    .map((x) => x.trim())
+    .filter((x) => /^\d+$/.test(x));
+}
+
+function loadConfig(overrides = {}) {
+  const dailyLimitRaw = overrides.dailyLimit ?? process.env.DAILY_LIMIT ?? '10';
+  const dailyLimit = Math.max(1, Number.parseInt(dailyLimitRaw, 10) || 10);
+
+  return {
+    token: overrides.token ?? process.env.BOT_TOKEN ?? '',
+    requiredChannel: overrides.requiredChannel ?? process.env.REQUIRED_CHANNEL ?? '@study_with_Roi',
+    requiredChannelUrl:
+      overrides.requiredChannelUrl ?? process.env.REQUIRED_CHANNEL_URL ?? 'https://t.me/study_with_Roi',
+    authorizedUser: overrides.authorizedUser ?? process.env.AUTHORIZED_USER ?? 'creador_de_ley',
+    adminIds: parseAdminIds(overrides.adminIds ?? process.env.ADMIN_IDS ?? ''),
+    dailyLimit,
+    resetTimezone: overrides.resetTimezone ?? process.env.RESET_TIMEZONE ?? DEFAULT_TIMEZONE,
+    dataDir: overrides.dataDir ?? process.env.DATA_DIR ?? '',
+    supabaseUrl: overrides.supabaseUrl ?? process.env.SUPABASE_URL ?? '',
+    supabaseSecretKey:
+      overrides.supabaseSecretKey ??
+      process.env.SUPABASE_SECRET_KEY ??
+      process.env.SUPABASE_SERVICE_ROLE_KEY ??
+      '',
+    supabaseRosterTable:
+      overrides.supabaseRosterTable ?? process.env.SUPABASE_ROSTER_TABLE ?? 'ttpu_roster',
+    supabaseQuestionsTable:
+      overrides.supabaseQuestionsTable ??
+      process.env.SUPABASE_QUESTIONS_TABLE ??
+      'roi_chem_questions'
+  };
+}
+
+/**
+ * Create and wire the Telegraf bot instance without launching it.
+ * Dependencies are injectable for offline unit and integration testing.
+ */
+function createBot(options = {}) {
+  const config = loadConfig(options.config || options);
+  if (!config.token) {
+    throw new Error('BOT_TOKEN is required. Set BOT_TOKEN in student_bot/.env or pass options.token.');
+  }
+
+  const TelegrafClass = options.TelegrafClass || Telegraf;
+  const now = typeof options.now === 'function' ? options.now : () => new Date();
+
+  const questionPool = options.questionPool || require(DEFAULT_QUESTIONS_FILE);
+  if (!Array.isArray(questionPool) || questionPool.length === 0) {
+    throw new Error('Question pool is empty or could not be loaded from ../on comp/questions.js.');
+  }
+
+  let studentsData = options.studentsData || null;
+  if (!studentsData) {
+    const studentsFile = options.studentsFile || DEFAULT_STUDENTS_FILE;
+    if (!fs.existsSync(studentsFile)) {
+      throw new Error(
+        `Student dataset not found at ${studentsFile}. Run "python scripts/extract_students.py" first.`
+      );
+    }
+    studentsData = loadStudents(studentsFile);
+  }
+
+  const resolvedUsersFile =
+    options.usersFile || (config.dataDir ? path.join(config.dataDir, 'users.json') : undefined);
+  const resolvedProgressDir =
+    options.progressDir || (config.dataDir ? path.join(config.dataDir, 'progress') : undefined);
+
+  const storage =
+    options.storage ||
+    createStorage({
+      usersFile: resolvedUsersFile,
+      progressDir: resolvedProgressDir,
+      timeZone: config.resetTimezone
+    });
+
+  const sessionManager = createSessionManager({
+    questionPool,
+    dailyLimit: config.dailyLimit,
+    rng: options.rng,
+    idGenerator: options.idGenerator
+  });
+
+  // In-memory registration state machine per Telegram user ID:
+  // { step: 'AWAITING_PHONE' | 'AWAITING_STUDENT_ID' | 'AWAITING_FULL_NAME', studentId?: string }
+  const regStates = new Map();
+
+  const bot = new TelegrafClass(config.token);
+
+  function isAdmin(tgUser) {
+    if (!tgUser) return false;
+    if (
+      config.authorizedUser &&
+      tgUser.username &&
+      tgUser.username.toLowerCase() === config.authorizedUser.toLowerCase()
+    ) {
+      return true;
+    }
+    if (config.adminIds.length > 0 && config.adminIds.includes(String(tgUser.id))) {
+      return true;
+    }
+    return false;
+  }
+
+  async function startVerificationFlow(ctx, introText = null) {
+    const user = ctx.from;
+    const storedUser = await storage.upsertUser(user, {}, now());
+
+    if (storedUser.verified) {
+      regStates.delete(user.id);
+      return ctx.reply(
+        `✅ You are already verified!\n\n` +
+          `Student ID: ${storedUser.student_id}\n` +
+          `Name: ${storedUser.verified_full_name}\n` +
+          (storedUser.student_group ? `Group: ${storedUser.student_group}\n` : '') +
+          `\nType /quiz to start practicing or /profile to view your stats.`,
+        Markup.removeKeyboard()
+      );
+    }
+
+    const prefix = introText ? `${introText}\n\n` : '';
+
+    if (!storedUser.phone_number) {
+      regStates.set(user.id, { step: 'AWAITING_PHONE' });
+      return ctx.reply(
+        `${prefix}Step 1/3 — Phone Verification:\n` +
+          `Please share your own phone number using the button below.\n` +
+          `(Send /cancel anytime to stop.)`,
+        Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
+          .oneTime()
+          .resize()
+      );
+    }
+
+    regStates.set(user.id, { step: 'AWAITING_STUDENT_ID' });
+    return ctx.reply(
+      `${prefix}Step 2/3 — Student ID:\n` +
+        `Please enter your Student ID (for example: U12345 or AD12345).\n` +
+        `(Send /cancel anytime to stop.)`,
+      Markup.removeKeyboard()
+    );
+  }
+
+  async function checkChannelSubscription(ctx, storedUser) {
+    if (storedUser && storedUser.is_allowed === true) {
+      return { ok: true };
+    }
+    try {
+      const member = await ctx.telegram.getChatMember(config.requiredChannel, ctx.from.id);
+      if (member && VALID_MEMBER_STATUSES.includes(member.status)) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'NOT_MEMBER' };
+    } catch (err) {
+      console.error('Error checking channel subscription:', err.message || err);
+      return { ok: false, reason: 'API_ERROR' };
+    }
+  }
+
+  async function sendCurrentQuestion(ctx, session) {
+    const formatted = sessionManager.formatCurrentQuestion(session);
+    if (!formatted) return;
+
+    const inlineButtons = formatted.buttons.map((b) =>
+      Markup.button.callback(b.label, b.callbackData)
+    );
+
+    await ctx.reply(formatted.text, Markup.inlineKeyboard([inlineButtons]));
+  }
+
+  async function sendQuizSummary(ctx, score, total, updatedUser) {
+    const percentage = total > 0 ? Math.round((score / total) * 100) : 0;
+    const remaining = updatedUser.is_allowed
+      ? 'Unlimited (Admin)'
+      : `${Math.max(0, config.dailyLimit - updatedUser.questions_today)}/${config.dailyLimit}`;
+
+    let praise = 'Keep practicing! 📚';
+    if (percentage === 100) praise = 'Excellent work! 🌟';
+    else if (percentage >= 70) praise = 'Good job! 👍';
+
+    const msg =
+      `🎉 Quiz Finished!\n\n` +
+      `Score: ${score}/${total} (${percentage}%) — ${praise}\n` +
+      `Remaining today: ${remaining} (resets 00:00 ${config.resetTimezone})\n\n` +
+      `Type /quiz to practice again or /profile to view your stats.`;
+
+    await ctx.reply(msg);
+  }
+
+  // -------------------- USER COMMANDS --------------------
+
+  bot.command('start', async (ctx) => {
+    const storedUser = await storage.upsertUser(ctx.from, {}, now());
+    await storage.syncDailyQuota(ctx.from.id, now());
+
+    if (storedUser.verified) {
+      regStates.delete(ctx.from.id);
+      return ctx.reply(
+        `🧪 Welcome back, ${storedUser.verified_full_name}!\n\n` +
+          `Student ID: ${storedUser.student_id}\n` +
+          `Daily Limit: ${config.dailyLimit} questions/day (resets at 00:00 ${config.resetTimezone}).\n\n` +
+          `Commands:\n` +
+          `/quiz — Start a chemistry quiz\n` +
+          `/profile — View your profile & daily quota`,
+        Markup.removeKeyboard()
+      );
+    }
+
+    return startVerificationFlow(
+      ctx,
+      `🧪 Welcome to the Chemistry Exam Prep Bot!\n` +
+        `Access is restricted to verified students (Daily limit: ${config.dailyLimit} questions/day).\n` +
+        `Let's complete a quick 3-step student verification.`
+    );
+  });
+
+  bot.command('verify', async (ctx) => {
+    return startVerificationFlow(ctx);
+  });
+
+  bot.command('cancel', async (ctx) => {
+    const hadReg = regStates.delete(ctx.from.id);
+    if (hadReg) {
+      return ctx.reply(
+        '❌ Verification cancelled. You can restart anytime with /verify.',
+        Markup.removeKeyboard()
+      );
+    }
+    return ctx.reply('ℹ️ There is no active verification to cancel.', Markup.removeKeyboard());
+  });
+
+  bot.command('profile', async (ctx) => {
+    await storage.upsertUser(ctx.from, {}, now());
+    const storedUser = await storage.syncDailyQuota(ctx.from.id, now());
+
+    if (!storedUser.verified) {
+      return ctx.reply(
+        '🔒 Your account is not verified yet.\nType /verify to link your Student ID.'
+      );
+    }
+
+    const totalSolved = storedUser.total_solved || 0;
+    const totalCorrect = storedUser.total_correct || 0;
+    const accuracy = totalSolved > 0 ? `${Math.round((totalCorrect / totalSolved) * 100)}%` : 'N/A';
+
+    const lines = [
+      '👤 Student Profile',
+      '',
+      `Student ID: ${storedUser.student_id}`,
+      `Full Name: ${storedUser.verified_full_name}`
+    ];
+    if (storedUser.student_group) lines.push(`Group: ${storedUser.student_group}`);
+    if (storedUser.student_faculty) lines.push(`Faculty: ${storedUser.student_faculty}`);
+    lines.push('');
+    lines.push(
+      `Today's Usage: ${storedUser.questions_today}/${config.dailyLimit}` +
+        (storedUser.is_allowed ? ' (Admin bypass)' : '')
+    );
+    lines.push(`Total Solved: ${totalSolved} (Correct: ${totalCorrect}, Accuracy: ${accuracy})`);
+    lines.push(`Daily Reset: 00:00 (${config.resetTimezone})`);
+
+    return ctx.reply(lines.join('\n'));
+  });
+
+  bot.command('quiz', async (ctx) => {
+    await storage.upsertUser(ctx.from, {}, now());
+    const storedUser = await storage.syncDailyQuota(ctx.from.id, now());
+
+    // 1. Must be verified student
+    if (!storedUser.verified) {
+      return startVerificationFlow(
+        ctx,
+        '🔒 You must verify your Student ID before taking a chemistry quiz.'
+      );
+    }
+
+    regStates.delete(ctx.from.id);
+
+    // 2. Must be subscribed to required channel (unless admin bypass)
+    const sub = await checkChannelSubscription(ctx, storedUser);
+    if (!sub.ok) {
+      if (sub.reason === 'NOT_MEMBER') {
+        return ctx.reply(
+          `🔒 You must join our channel ${config.requiredChannel} to take the quiz.`,
+          Markup.inlineKeyboard([
+            [Markup.button.url('Join Channel', config.requiredChannelUrl)],
+            [Markup.button.callback('✅ I have joined', 'check_subscription')]
+          ])
+        );
+      }
+      return ctx.reply(
+        `⚠️ I cannot verify your subscription to ${config.requiredChannel} right now.\n` +
+          `Please make sure the bot is an admin in the channel and try again.`
+      );
+    }
+
+    // 3. Check daily quota (Asia/Tashkent)
+    const remaining = storedUser.is_allowed
+      ? config.dailyLimit
+      : Math.max(0, config.dailyLimit - storedUser.questions_today);
+
+    if (!storedUser.is_allowed && remaining <= 0) {
+      return ctx.reply(
+        `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow!`
+      );
+    }
+
+    const quizCount = Math.min(config.dailyLimit, remaining);
+    const session = sessionManager.startSession(ctx.from.id, quizCount);
+    if (!session) {
+      return ctx.reply('⚠️ No questions are currently available.');
+    }
+
+    await ctx.reply(
+      `🧪 Starting Chemistry Quiz! (${session.questions.length} question${
+        session.questions.length === 1 ? '' : 's'
+      })`
+    );
+    return sendCurrentQuestion(ctx, session);
+  });
+
+  // -------------------- ADMIN COMMANDS --------------------
+
+  bot.command('users', async (ctx) => {
+    if (!isAdmin(ctx.from)) return;
+
+    const users = await storage.getUsers();
+    if (users.length > 0) {
+      const content = JSON.stringify(users, null, 2);
+      return ctx.replyWithDocument({ source: Buffer.from(content, 'utf8'), filename: 'users.json' });
+    }
+    return ctx.reply('No user data logged yet.');
+  });
+
+  bot.command('stats', async (ctx) => {
+    if (!isAdmin(ctx.from)) return;
+
+    const stats = await storage.getStats(now());
+    return ctx.reply(
+      `📊 Bot Statistics (${stats.today} ${config.resetTimezone})\n\n` +
+        `Authorized Students in Dataset: ${studentsData.total_students}\n` +
+        `Total Telegram Users: ${stats.totalUsers}\n` +
+        `Verified Students: ${stats.verifiedUsers}\n` +
+        `Active Today: ${stats.activeToday}`
+    );
+  });
+
+  bot.command('get_progress', async (ctx) => {
+    if (!isAdmin(ctx.from)) return;
+
+    const parts = (ctx.message.text || '').trim().split(/\s+/);
+    if (parts.length < 2) {
+      return ctx.reply('⚠️ Usage: /get_progress <user_id>');
+    }
+
+    const targetId = parts[1];
+    if (!isValidNumericUserId(targetId)) {
+      return ctx.reply('❌ Invalid user ID. Must contain digits only.');
+    }
+
+    const content = await storage.getProgressText(targetId);
+    if (content) {
+      return ctx.replyWithDocument({
+        source: Buffer.from(content, 'utf8'),
+        filename: `progress_${targetId}.txt`
+      });
+    }
+    return ctx.reply(`❌ No progress found for user ID: ${targetId}`);
+  });
+
+  bot.command('unlink', async (ctx) => {
+    if (!isAdmin(ctx.from)) return;
+
+    const parts = (ctx.message.text || '').trim().split(/\s+/);
+    if (parts.length < 2) {
+      return ctx.reply('⚠️ Usage: /unlink <student_id>');
+    }
+
+    const targetStudentId = normalizeStudentId(parts.slice(1).join(''));
+    const unlinked = await storage.unlinkStudentId(targetStudentId);
+    if (!unlinked) {
+      return ctx.reply(`❌ No Telegram account is currently linked to Student ID: ${targetStudentId}`);
+    }
+
+    regStates.delete(unlinked.id);
+    sessionManager.clearSession(unlinked.id);
+    return ctx.reply(
+      `✅ Unlinked Student ID ${targetStudentId} from Telegram user ${unlinked.id}.`
+    );
+  });
+
+  // -------------------- CALLBACK ACTIONS --------------------
+
+  bot.action('check_subscription', async (ctx) => {
+    const storedUser = await storage.upsertUser(ctx.from, {}, now());
+    const sub = await checkChannelSubscription(ctx, storedUser);
+
+    if (sub.ok) {
+      await ctx.answerCbQuery('✅ Verified!');
+      return ctx.reply('✅ Channel subscription verified! Type /quiz to start.');
+    }
+    if (sub.reason === 'NOT_MEMBER') {
+      return ctx.answerCbQuery('❌ You have not joined the channel yet.', { show_alert: true });
+    }
+    return ctx.answerCbQuery(
+      '⚠️ Cannot verify subscription right now. Please make sure the bot is an admin in the channel.',
+      { show_alert: true }
+    );
+  });
+
+  bot.action(ANSWER_CALLBACK_REGEX, async (ctx) => {
+    const userId = ctx.from.id;
+    const rawData = ctx.callbackQuery && ctx.callbackQuery.data ? ctx.callbackQuery.data : '';
+    const parsed = parseAnswerCallbackData(rawData);
+    if (!parsed) {
+      return ctx.answerCbQuery('Invalid answer action.');
+    }
+
+    await storage.upsertUser(ctx.from, {}, now());
+    const storedUser = await storage.syncDailyQuota(userId, now());
+
+    if (!storedUser.is_allowed && storedUser.questions_today >= config.dailyLimit) {
+      sessionManager.clearSession(userId);
+      await ctx.editMessageReplyMarkup(undefined).catch(() => {});
+      await ctx.answerCbQuery('Daily limit reached.');
+      return ctx.reply(
+        `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow!`
+      );
+    }
+
+    const res = sessionManager.submitAnswer(userId, parsed);
+    if (!res.ok) {
+      return ctx.answerCbQuery('This button is no longer active.');
+    }
+
+    // Clear inline buttons on the answered message so it cannot be tapped again
+    await ctx.editMessageReplyMarkup(undefined).catch(() => {});
+
+    // Persist quota, totals, and per-user progress log
+    const updatedUser = await storage.recordAnswer(userId, res.isCorrect, now());
+    await storage.logProgress(userId, res.question.id, res.isCorrect, now());
+
+    const feedback = res.isCorrect
+      ? '✅ Correct!'
+      : `❌ Incorrect. The correct answer was ${res.correctOption.label.toUpperCase()}) ${res.correctOption.text}`;
+
+    await ctx.reply(feedback);
+    await ctx.answerCbQuery();
+
+    const reachedCap = !updatedUser.is_allowed && updatedUser.questions_today >= config.dailyLimit;
+    if (res.finished || reachedCap) {
+      if (!res.finished) {
+        sessionManager.clearSession(userId);
+      }
+      return sendQuizSummary(ctx, res.score, res.total, updatedUser);
+    }
+
+    const activeSession = sessionManager.getSession(userId);
+    return sendCurrentQuestion(ctx, activeSession);
+  });
+
+  // -------------------- CONTACT & TEXT INPUT (VERIFICATION FLOW) --------------------
+
+  bot.on('contact', async (ctx) => {
+    const contact = ctx.message.contact;
+    const user = ctx.from;
+
+    if (!contact || contact.user_id !== user.id) {
+      return ctx.reply('❌ Please share your own phone number using the button below.');
+    }
+
+    const updated = await storage.upsertUser(user, { phone_number: contact.phone_number }, now());
+
+    if (updated.verified) {
+      regStates.delete(user.id);
+      return ctx.reply('✅ Phone number updated!', Markup.removeKeyboard());
+    }
+
+    regStates.set(user.id, { step: 'AWAITING_STUDENT_ID' });
+    return ctx.reply(
+      '✅ Phone number verified!\n\n' +
+        'Step 2/3 — Student ID:\n' +
+        'Please enter your Student ID (for example: U12345 or AD12345).\n' +
+        '(Send /cancel anytime to stop.)',
+      Markup.removeKeyboard()
+    );
+  });
+
+  bot.on('text', async (ctx) => {
+    const text = (ctx.message.text || '').trim();
+    // Never treat slash commands as registration inputs
+    if (!text || text.startsWith('/')) return;
+
+    const userId = ctx.from.id;
+    const state = regStates.get(userId);
+    if (!state) return;
+
+    if (state.step === 'AWAITING_PHONE') {
+      return ctx.reply(
+        '📱 Please tap the "Share Phone Number" button below (or send /cancel to stop).',
+        Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
+          .oneTime()
+          .resize()
+      );
+    }
+
+    if (state.step === 'AWAITING_STUDENT_ID') {
+      const normalizedId = normalizeStudentId(text);
+      if (!normalizedId || normalizedId.length < 3) {
+        return ctx.reply(
+          '⚠️ Please enter a valid Student ID (for example: U12345 or AD12345), or send /cancel.'
+        );
+      }
+      regStates.set(userId, { step: 'AWAITING_FULL_NAME', studentId: normalizedId });
+      return ctx.reply(
+        `Got Student ID: ${normalizedId}\n\n` +
+          `Step 3/3 — Full Name:\n` +
+          `Please enter your Surname and First Name (for example: Aliev Jasur).\n` +
+          `(Send /cancel anytime to stop.)`
+      );
+    }
+
+    if (state.step === 'AWAITING_FULL_NAME') {
+      const check = verifyStudent(studentsData, state.studentId, text);
+
+      if (!check.ok) {
+        regStates.delete(userId);
+        if (check.reason === 'NAME_TOO_SHORT') {
+          return ctx.reply(
+            '❌ Please enter both your surname and first name (at least 2 words).\n' +
+              'Send /verify to try again.'
+          );
+        }
+        // Generic rejection: never leak whether the ID exists or the student's real name
+        return ctx.reply(
+          '❌ Verification failed. Your Student ID and Full Name did not match our official student list.\n' +
+            'Please check for spelling mistakes and send /verify to try again.'
+        );
+      }
+
+      // Enforce 1 Student ID per Telegram account
+      const claimedBy = await storage.findUserByStudentId(check.student.student_id);
+      if (claimedBy && claimedBy.id !== userId) {
+        regStates.delete(userId);
+        return ctx.reply(
+          '🚫 This Student ID is already linked to another Telegram account.\n' +
+            'If you lost access to your previous account, please contact an administrator to unlink it.'
+        );
+      }
+
+      await storage.upsertUser(
+        ctx.from,
+        {
+          verified: true,
+          student_id: check.student.student_id,
+          verified_full_name: check.student.full_name,
+          student_group: check.student.group || '',
+          student_faculty: check.student.faculty || '',
+          verified_at: now().toISOString()
+        },
+        now()
+      );
+      regStates.delete(userId);
+
+      const groupLine = check.student.group ? `Group: ${check.student.group}\n` : '';
+      const facultyLine = check.student.faculty ? `Faculty: ${check.student.faculty}\n` : '';
+
+      return ctx.reply(
+        `✅ Verification successful!\n\n` +
+          `Welcome, ${check.student.full_name}!\n` +
+          `Student ID: ${check.student.student_id}\n` +
+          groupLine +
+          facultyLine +
+          `\nYou can now run /quiz to start practicing (up to ${config.dailyLimit} questions/day).`,
+        Markup.removeKeyboard()
+      );
+    }
+  });
+
+  // Global error handler
+  bot.catch((err, ctx) => {
+    console.error(`Bot error for update ${ctx && ctx.updateType ? ctx.updateType : 'unknown'}:`, err);
+  });
+
+  return {
+    bot,
+    config,
+    storage,
+    studentsData,
+    questionPool,
+    sessionManager,
+    regStates,
+    isAdmin
+  };
+}
+
+/**
+ * Async production bootstrap:
+ * - When SUPABASE_URL is set, loads locked questions (`roi_chem_questions`),
+ *   locked student roster (`ttpu_roster`), and persists users/progress in Supabase
+ *   (`roi_bot_users`, `roi_bot_progress`) using SUPABASE_SECRET_KEY.
+ * - Otherwise falls back to local JSON/JS files for offline development.
+ */
+async function bootstrapBot(options = {}) {
+  const config = loadConfig(options.config || options);
+
+  if (options.supabaseClient || config.supabaseUrl) {
+    if (!options.supabaseClient && !config.supabaseSecretKey) {
+      throw new Error(
+        'SUPABASE_URL is configured, but SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) is missing. ' +
+          'Set your locked Supabase secret key in environment variables.'
+      );
+    }
+
+    const supabase =
+      options.supabaseClient ||
+      createSupabaseClient({
+        url: config.supabaseUrl,
+        secretKey: config.supabaseSecretKey
+      });
+
+    const [questionPool, studentsData] = await Promise.all([
+      options.questionPool || loadQuestionsFromSupabase(supabase, config.supabaseQuestionsTable),
+      options.studentsData || loadStudentsFromSupabase(supabase, config.supabaseRosterTable)
+    ]);
+
+    const storage =
+      options.storage ||
+      createSupabaseStorage({
+        supabase,
+        timeZone: config.resetTimezone
+      });
+
+    return createBot({
+      ...options,
+      config,
+      questionPool,
+      studentsData,
+      storage
+    });
+  }
+
+  return createBot({ ...options, config });
+}
+
+if (require.main === module) {
+  bootstrapBot()
+    .then(({ bot, config, storage, studentsData, questionPool }) => {
+      const backend = storage.backend === 'supabase' ? 'supabase' : 'local-file';
+      bot
+        .launch(() => {
+          console.log(
+            `Student Chemistry Bot running [backend: ${backend}] (${studentsData.total_students} authorized students, ${questionPool.length} questions, daily limit ${config.dailyLimit}, tz ${config.resetTimezone}).`
+          );
+        })
+        .catch((err) => {
+          console.error('Failed to launch bot:', err);
+          process.exit(1);
+        });
+
+      process.once('SIGINT', () => bot.stop('SIGINT'));
+      process.once('SIGTERM', () => bot.stop('SIGTERM'));
+    })
+    .catch((err) => {
+      console.error('Failed to initialize bot:', err.message || err);
+      process.exit(1);
+    });
+}
+
+module.exports = {
+  createBot,
+  bootstrapBot,
+  loadConfig,
+  parseAdminIds
+};
