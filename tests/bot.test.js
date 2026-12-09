@@ -32,7 +32,8 @@ const {
   loadStudentsFromSupabase,
   createSupabaseStorage
 } = require('../src/supabaseStore');
-const { createBot, bootstrapBot } = require('../bot');
+const { createBot, bootstrapBot, parseAdminUsernames } = require('../bot');
+const { computeDetailedStats, buildStatsCsv } = require('../src/analytics');
 
 // Build a deterministic 15-question synthetic pool so tests work cleanly in public CI
 // without requiring any private question bank file on disk.
@@ -182,6 +183,7 @@ class MockTelegraf {
 
 function makeMockCtx({
   from,
+  chat = { type: 'private' },
   text = '',
   contact = null,
   callbackData = null,
@@ -195,6 +197,7 @@ function makeMockCtx({
 
   const ctx = {
     from,
+    chat,
     message: {
       text,
       contact
@@ -883,6 +886,153 @@ test('bot.js: full verification, 1-ID lock, channel check, 10/day cap, Tashkent 
     await bot.dispatchCommand('unlink', mock.ctx);
     assert.match(mock.replies[0].text, /Unlinked Student ID DEMO1002/);
     assert.equal(storage.getUser(5001).verified, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// -------------------- 6. ADMIN ANALYTICS & CONFIDENTIALITY TESTS --------------------
+
+test('analytics & admin confidentiality: averages, @RM_money_minded access, non-admin block, and group DM guard', async () => {
+  assert.deepEqual(parseAdminUsernames(' @RM_money_minded , AnotherAdmin '), [
+    'rm_money_minded',
+    'anotheradmin'
+  ]);
+
+  const tmpDir = makeTempDir();
+  try {
+    const nowTime = new Date('2026-05-02T10:00:00Z'); // 2026-05-02 in Asia/Tashkent
+    const app = createBot({
+      token: 'TEST_TOKEN_ANALYTICS',
+      TelegrafClass: MockTelegraf,
+      studentsData: SYNTHETIC_STUDENTS,
+      questionPool: TEST_QUESTION_POOL,
+      usersFile: path.join(tmpDir, 'users.json'),
+      progressDir: path.join(tmpDir, 'progress'),
+      dailyLimit: 10,
+      resetTimezone: 'Asia/Tashkent',
+      authorizedUser: '@RM_money_minded',
+      now: () => nowTime
+    });
+
+    const { bot, storage } = app;
+    const adminUser = { id: 8001, username: 'RM_money_minded', first_name: 'Admin' };
+    const regularStudent = { id: 6001, username: 'alice_chem', first_name: 'Alice' };
+
+    // Seed 3 users: 2 active verified students (80% & 50%) + 1 unverified user (0 solved)
+    storage.upsertUser(
+      regularStudent,
+      {
+        verified: true,
+        student_id: 'DEMO1001',
+        verified_full_name: 'QODIROVA XADICHA',
+        student_group: 'DEMO-23',
+        student_faculty: 'Demo Engineering',
+        phone_number: '+998901110001',
+        last_quiz_date: '2026-05-02',
+        questions_today: 5,
+        total_solved: 10,
+        total_correct: 8
+      },
+      nowTime
+    );
+    storage.upsertUser(
+      { id: 6002, username: 'bob_chem', first_name: 'Bob' },
+      {
+        verified: true,
+        student_id: 'DEMO1002',
+        verified_full_name: 'KARIMOV BEKHRUZ',
+        student_group: 'DEMO-26',
+        student_faculty: 'Demo Engineering',
+        last_quiz_date: '2026-05-01',
+        questions_today: 4, // yesterday -> should count as 0 today
+        total_solved: 6,
+        total_correct: 3
+      },
+      nowTime
+    );
+    storage.upsertUser(
+      { id: 6003, username: 'newcomer', first_name: 'New' },
+      { verified: false, total_solved: 0, total_correct: 0 },
+      nowTime
+    );
+    storage.logProgress(6001, 'test_q_01', true, nowTime);
+    storage.logProgress(6001, 'test_q_02', false, nowTime);
+
+    // Direct analytics math verification:
+    // Total solved = 16, correct = 11 -> overall 68.75% (68.8%)
+    // Active quiz takers = 2 -> avg solved = 8.0, avg correct = 5.5
+    // Mean & median student accuracy = (80 + 50)/2 = 65.0%
+    const computed = computeDetailedStats(storage.getUsers(), {
+      now: nowTime,
+      timeZone: 'Asia/Tashkent',
+      rosterTotal: 5
+    });
+    assert.equal(computed.totalUsers, 3);
+    assert.equal(computed.verifiedUsers, 2);
+    assert.equal(computed.activeToday, 1);
+    assert.equal(computed.questionsAnsweredToday, 5);
+    assert.equal(computed.totalSolved, 16);
+    assert.equal(computed.totalCorrect, 11);
+    assert.equal(computed.avgSolvedPerActive, 8);
+    assert.equal(computed.avgCorrectPerActive, 5.5);
+    assert.equal(computed.meanStudentAccuracy, 65);
+    assert.equal(computed.medianStudentAccuracy, 65);
+
+    // 1. Non-admin gets ZERO output across ALL confidential admin commands
+    for (const cmd of ['admin', 'stats', 'students', 'leaderboard', 'today', 'student', 'export_stats', 'users']) {
+      const m = makeMockCtx({ from: regularStudent, text: `/${cmd} DEMO1001` });
+      await bot.dispatchCommand(cmd, m.ctx);
+      assert.equal(m.replies.length, 0, `Non-admin should be silently ignored on /${cmd}`);
+      assert.equal(m.documents.length, 0, `Non-admin should receive no files on /${cmd}`);
+    }
+
+    // 2. Admin running confidential command inside a group chat is blocked to protect privacy
+    let m = makeMockCtx({ from: adminUser, chat: { type: 'group' }, text: '/stats' });
+    await bot.dispatchCommand('stats', m.ctx);
+    assert.match(m.replies[0].text, /only available in private chat/i);
+    assert.doesNotMatch(m.replies[0].text, /QODIROVA/i);
+
+    // 3. Admin in private DM gets full /admin menu, /stats averages, /students, /today, /student, /export_stats
+    m = makeMockCtx({ from: adminUser, text: '/admin' });
+    await bot.dispatchCommand('admin', m.ctx);
+    assert.match(m.replies[0].text, /Confidential Admin Console/);
+
+    m = makeMockCtx({ from: adminUser, text: '/stats' });
+    await bot.dispatchCommand('stats', m.ctx);
+    assert.match(m.replies[0].text, /Overall Accuracy: 68\.8%/);
+    assert.match(m.replies[0].text, /Avg Solved \/ Active Student: 8/);
+    assert.match(m.replies[0].text, /Avg Correct \/ Active Student: 5\.5/);
+    assert.match(m.replies[0].text, /Mean Student Accuracy: 65\.0%/);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+
+    m = makeMockCtx({ from: adminUser, text: '/students' });
+    await bot.dispatchCommand('students', m.ctx);
+    assert.match(m.replies[0].text, /1\. ✅ QODIROVA XADICHA \[DEMO1001\]/);
+    assert.match(m.replies[0].text, /8\/10 \(80\.0%\)/);
+    assert.match(m.replies[0].text, /2\. ✅ KARIMOV BEKHRUZ \[DEMO1002\]/);
+
+    m = makeMockCtx({ from: adminUser, text: '/today' });
+    await bot.dispatchCommand('today', m.ctx);
+    assert.match(m.replies[0].text, /Active: 1/);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+    assert.doesNotMatch(m.replies[0].text, /KARIMOV BEKHRUZ/);
+
+    m = makeMockCtx({ from: adminUser, text: '/student DEMO1001' });
+    await bot.dispatchCommand('student', m.ctx);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+    assert.match(m.replies[0].text, /Correct: 8 \| Wrong: 2/);
+    assert.match(m.replies[0].text, /Last 2 Answers \(1\/2\): ✅❌/);
+
+    m = makeMockCtx({ from: adminUser, text: '/export_stats' });
+    await bot.dispatchCommand('export_stats', m.ctx);
+    assert.equal(m.documents.length, 1);
+    assert.equal(m.documents[0].filename, 'chemistry_bot_stats_2026-05-02.csv');
+    const csvText = m.documents[0].source.toString('utf8');
+    assert.match(csvText, /student_id,full_name,group/);
+    assert.match(csvText, /DEMO1001,QODIROVA XADICHA,DEMO-23/);
+    assert.match(csvText, /SUMMARY/);
+    assert.equal(buildStatsCsv(computed), csvText);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

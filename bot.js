@@ -28,6 +28,15 @@ const {
   loadStudentsFromSupabase,
   createSupabaseStorage
 } = require('./src/supabaseStore');
+const {
+  computeDetailedStats,
+  formatStatsMessage,
+  formatStudentsPage,
+  formatTodayMessage,
+  findUserByQuery,
+  formatStudentDetailMessage,
+  buildStatsCsv
+} = require('./src/analytics');
 
 const BUNDLED_QUESTIONS_FILE = path.join(__dirname, 'data', 'questions.js');
 const FALLBACK_QUESTIONS_FILE = path.join(__dirname, '..', 'on comp', 'questions.js');
@@ -35,6 +44,14 @@ const DEFAULT_QUESTIONS_FILE = fs.existsSync(BUNDLED_QUESTIONS_FILE)
   ? BUNDLED_QUESTIONS_FILE
   : FALLBACK_QUESTIONS_FILE;
 const VALID_MEMBER_STATUSES = ['creator', 'administrator', 'member', 'restricted'];
+
+function parseAdminUsernames(raw) {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(',');
+  return items
+    .map((x) => String(x).trim().replace(/^@+/, '').toLowerCase())
+    .filter(Boolean);
+}
 
 function parseAdminIds(raw) {
   if (!raw) return [];
@@ -48,13 +65,21 @@ function parseAdminIds(raw) {
 function loadConfig(overrides = {}) {
   const dailyLimitRaw = overrides.dailyLimit ?? process.env.DAILY_LIMIT ?? '10';
   const dailyLimit = Math.max(1, Number.parseInt(dailyLimitRaw, 10) || 10);
+  const authorizedUserRaw =
+    overrides.authorizedUsers ??
+    overrides.authorizedUser ??
+    process.env.AUTHORIZED_USERS ??
+    process.env.AUTHORIZED_USER ??
+    'creador_de_ley';
+  const authorizedUsers = parseAdminUsernames(authorizedUserRaw);
 
   return {
     token: overrides.token ?? process.env.BOT_TOKEN ?? '',
     requiredChannel: overrides.requiredChannel ?? process.env.REQUIRED_CHANNEL ?? '@study_with_Roi',
     requiredChannelUrl:
       overrides.requiredChannelUrl ?? process.env.REQUIRED_CHANNEL_URL ?? 'https://t.me/study_with_Roi',
-    authorizedUser: overrides.authorizedUser ?? process.env.AUTHORIZED_USER ?? 'creador_de_ley',
+    authorizedUser: authorizedUsers[0] || '',
+    authorizedUsers,
     adminIds: parseAdminIds(overrides.adminIds ?? process.env.ADMIN_IDS ?? ''),
     dailyLimit,
     resetTimezone: overrides.resetTimezone ?? process.env.RESET_TIMEZONE ?? DEFAULT_TIMEZONE,
@@ -132,9 +157,9 @@ function createBot(options = {}) {
   function isAdmin(tgUser) {
     if (!tgUser) return false;
     if (
-      config.authorizedUser &&
+      config.authorizedUsers.length > 0 &&
       tgUser.username &&
-      tgUser.username.toLowerCase() === config.authorizedUser.toLowerCase()
+      config.authorizedUsers.includes(String(tgUser.username).trim().replace(/^@+/, '').toLowerCase())
     ) {
       return true;
     }
@@ -142,6 +167,26 @@ function createBot(options = {}) {
       return true;
     }
     return false;
+  }
+
+  async function requireAdminPrivate(ctx) {
+    if (!isAdmin(ctx.from)) return false;
+    if (ctx.chat && ctx.chat.type && ctx.chat.type !== 'private') {
+      await ctx.reply(
+        '🔒 Confidential admin analytics are only available in private chat with the bot.'
+      );
+      return false;
+    }
+    return true;
+  }
+
+  async function loadDetailedStats() {
+    const users = await storage.getUsers();
+    return computeDetailedStats(users, {
+      now: now(),
+      timeZone: config.resetTimezone,
+      rosterTotal: studentsData.total_students
+    });
   }
 
   async function startVerificationFlow(ctx, introText = null) {
@@ -235,6 +280,11 @@ function createBot(options = {}) {
     const storedUser = await storage.upsertUser(ctx.from, {}, now());
     await storage.syncDailyQuota(ctx.from.id, now());
 
+    const adminHint =
+      isAdmin(ctx.from) && (!ctx.chat || !ctx.chat.type || ctx.chat.type === 'private')
+        ? '\n\n🛡 Admin access active — send /admin for confidential statistics & user reports.'
+        : '';
+
     if (storedUser.verified) {
       regStates.delete(ctx.from.id);
       return ctx.reply(
@@ -243,7 +293,8 @@ function createBot(options = {}) {
           `Daily Limit: ${config.dailyLimit} questions/day (resets at 00:00 ${config.resetTimezone}).\n\n` +
           `Commands:\n` +
           `/quiz — Start a chemistry quiz\n` +
-          `/profile — View your profile & daily quota`,
+          `/profile — View your profile & daily quota` +
+          adminHint,
         Markup.removeKeyboard()
       );
     }
@@ -252,7 +303,8 @@ function createBot(options = {}) {
       ctx,
       `🧪 Welcome to the Chemistry Exam Prep Bot!\n` +
         `Access is restricted to verified students (Daily limit: ${config.dailyLimit} questions/day).\n` +
-        `Let's complete a quick 3-step student verification.`
+        `Let's complete a quick 3-step student verification.` +
+        adminHint
     );
   });
 
@@ -361,10 +413,28 @@ function createBot(options = {}) {
     return sendCurrentQuestion(ctx, session);
   });
 
-  // -------------------- ADMIN COMMANDS --------------------
+  // -------------------- ADMIN COMMANDS (CONFIDENTIAL, PRIVATE DM ONLY) --------------------
+
+  bot.command('admin', async (ctx) => {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    return ctx.reply(
+      `🛡 Confidential Admin Console\n\n` +
+        `Analytics & Student Reports:\n` +
+        `/stats — Overall usage, averages, median accuracy & top 5\n` +
+        `/students [page] — Ranked list of all users, scores & accuracy\n` +
+        `/today — Students active today & today's average\n` +
+        `/student <id | @user | name> — Full report & recent streak for one student\n` +
+        `/export_stats — Download CSV spreadsheet of all students & averages\n\n` +
+        `Raw Data & Management:\n` +
+        `/users — Download raw users.json\n` +
+        `/get_progress <tg_id> — Download raw answer log for a Telegram ID\n` +
+        `/unlink <student_id> — Unlink a Student ID from its Telegram account`
+    );
+  });
 
   bot.command('users', async (ctx) => {
-    if (!isAdmin(ctx.from)) return;
+    if (!(await requireAdminPrivate(ctx))) return;
 
     const users = await storage.getUsers();
     if (users.length > 0) {
@@ -375,20 +445,84 @@ function createBot(options = {}) {
   });
 
   bot.command('stats', async (ctx) => {
-    if (!isAdmin(ctx.from)) return;
+    if (!(await requireAdminPrivate(ctx))) return;
 
-    const stats = await storage.getStats(now());
+    const stats = await loadDetailedStats();
+    return ctx.reply(formatStatsMessage(stats));
+  });
+
+  async function handleStudentsList(ctx) {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const parts = (ctx.message.text || '').trim().split(/\s+/);
+    const page = parts.length >= 2 ? Number.parseInt(parts[1], 10) || 1 : 1;
+    const stats = await loadDetailedStats();
+    return ctx.reply(formatStudentsPage(stats, { page, dailyLimit: config.dailyLimit }));
+  }
+
+  bot.command('students', handleStudentsList);
+  bot.command('leaderboard', handleStudentsList);
+
+  bot.command('today', async (ctx) => {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const stats = await loadDetailedStats();
+    return ctx.reply(formatTodayMessage(stats, { dailyLimit: config.dailyLimit }));
+  });
+
+  bot.command('student', async (ctx) => {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const rawText = (ctx.message.text || '').trim();
+    const query = rawText.replace(/^\/student(?:@\w+)?\s*/i, '').trim();
+    if (!query) {
+      return ctx.reply('⚠️ Usage: /student <student_id | @username | telegram_id | name>');
+    }
+
+    const stats = await loadDetailedStats();
+    const { match, matches } = findUserByQuery(stats.ranked, query);
+
+    if (!match) {
+      if (matches.length > 1) {
+        const list = matches
+          .map((u) => `• ${u.displayName}${u.student_id ? ` [${u.student_id}]` : ''} (ID: ${u.id})`)
+          .join('\n');
+        return ctx.reply(
+          `Multiple users matched "${query}". Please specify the Student ID or Telegram ID:\n\n${list}`
+        );
+      }
+      return ctx.reply(`❌ No user found matching: ${query}`);
+    }
+
+    const progressText = await Promise.resolve()
+      .then(() => storage.getProgressText(match.id))
+      .catch(() => null);
     return ctx.reply(
-      `📊 Bot Statistics (${stats.today} ${config.resetTimezone})\n\n` +
-        `Authorized Students in Dataset: ${studentsData.total_students}\n` +
-        `Total Telegram Users: ${stats.totalUsers}\n` +
-        `Verified Students: ${stats.verifiedUsers}\n` +
-        `Active Today: ${stats.activeToday}`
+      formatStudentDetailMessage(match, {
+        dailyLimit: config.dailyLimit,
+        today: stats.today,
+        progressText
+      })
     );
   });
 
+  bot.command('export_stats', async (ctx) => {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const stats = await loadDetailedStats();
+    if (stats.totalUsers === 0) {
+      return ctx.reply('No user data logged yet to export.');
+    }
+
+    const csv = buildStatsCsv(stats);
+    return ctx.replyWithDocument({
+      source: Buffer.from(csv, 'utf8'),
+      filename: `chemistry_bot_stats_${stats.today}.csv`
+    });
+  });
+
   bot.command('get_progress', async (ctx) => {
-    if (!isAdmin(ctx.from)) return;
+    if (!(await requireAdminPrivate(ctx))) return;
 
     const parts = (ctx.message.text || '').trim().split(/\s+/);
     if (parts.length < 2) {
@@ -411,7 +545,7 @@ function createBot(options = {}) {
   });
 
   bot.command('unlink', async (ctx) => {
-    if (!isAdmin(ctx.from)) return;
+    if (!(await requireAdminPrivate(ctx))) return;
 
     const parts = (ctx.message.text || '').trim().split(/\s+/);
     if (parts.length < 2) {
@@ -713,5 +847,6 @@ module.exports = {
   createBot,
   bootstrapBot,
   loadConfig,
-  parseAdminIds
+  parseAdminIds,
+  parseAdminUsernames
 };

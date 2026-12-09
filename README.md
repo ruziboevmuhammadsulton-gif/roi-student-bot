@@ -1,4 +1,4 @@
-# ROI Student Chemistry Bot (`@roi_student_bot`)
+# ROI Student Chemistry Bot (`@Roi_chem_bot`)
 
 A verified-student Chemistry exam practice Telegram bot built with **Node.js (Telegraf)**, hosted on **Railway**, with all private datasets (exam questions, authorized student roster, user accounts, and quiz progress logs) stored securely in **Supabase PostgreSQL** behind Row-Level Security (RLS).
 
@@ -39,7 +39,14 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
   - Unbiased Fisher-Yates question sampling.
   - Daily quota resets at `00:00 Asia/Tashkent` (`UTC+5`).
   - Session- and index-scoped callback buttons (`ans_<sessionId>_<qIdx>_<optIdx>`) with inline markup cleanup so old buttons can never be double-clicked.
-- **Admin Commands:** `/users`, `/stats`, `/get_progress <user_id>` (strict numeric ID validation), and `/unlink <student_id>`.
+- **Confidential Admin Analytics (Private DM Only):**
+  - `/admin` — Admin console menu
+  - `/stats` — Cohort overview, total answered/correct/wrong, overall accuracy, average solved & correct per active student, mean & median student accuracy, and top 5 performers
+  - `/students [page]` (alias `/leaderboard`) — Paginated ranked list of all users, Student IDs, scores, accuracy %, and today's usage
+  - `/today` — Active students today & daily average
+  - `/student <student_id | @username | tg_id | name>` — Detailed student report & recent answer streak
+  - `/export_stats` — Download a UTF-8 CSV spreadsheet of all students and summary averages
+  - `/users`, `/get_progress <user_id>` (strict numeric ID validation), and `/unlink <student_id>`
 
 ---
 
@@ -49,6 +56,7 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
 .
 ├── bot.js                      # Main Telegraf bot & async Supabase/local bootstrap
 ├── src/
+│   ├── analytics.js            # Confidential admin cohort averages, rankings & CSV export
 │   ├── verifier.js             # Strict ID + Cyrillic/transliteration/fuzzy name matcher
 │   ├── supabaseStore.js        # Locked Supabase loaders & async user/progress storage
 │   ├── storage.js              # Local atomic JSON storage (offline dev & unit tests)
