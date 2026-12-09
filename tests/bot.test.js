@@ -10,6 +10,8 @@ const {
   DEFAULT_STUDENTS_FILE,
   loadStudents,
   normalizeStudentId,
+  normalizeUzbekPhoneNumber,
+  isValidUzbekPhoneNumber,
   normalizeNameTokens,
   phoneticKey,
   damerauLevenshtein,
@@ -1033,6 +1035,114 @@ test('analytics & admin confidentiality: averages, @RM_money_minded access, non-
     assert.match(csvText, /DEMO1001,QODIROVA XADICHA,DEMO-23/);
     assert.match(csvText, /SUMMARY/);
     assert.equal(buildStatsCsv(computed), csvText);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// -------------------- 7. STRICT +998 UZBEKISTAN PHONE NUMBER TESTS --------------------
+
+test('phone verification: enforces own real Uzbekistan +998 numbers only and blocks foreign numbers', async () => {
+  // Unit checks for normalizer/validator
+  assert.equal(normalizeUzbekPhoneNumber('+998901234567'), '+998901234567');
+  assert.equal(normalizeUzbekPhoneNumber('998901234567'), '+998901234567');
+  assert.equal(normalizeUzbekPhoneNumber('+998 90 123-45-67'), '+998901234567');
+  assert.equal(normalizeUzbekPhoneNumber('998 (33) 555-66-77'), '+998335556677');
+  assert.equal(isValidUzbekPhoneNumber('+998901234567'), true);
+
+  for (const invalid of [
+    '+12025550123',
+    '12025550123',
+    '+79161234567',
+    '+447911123456',
+    '+996555123456',
+    '+992901234567',
+    '+79981234567',
+    '+99812345',
+    '+99890123456789',
+    '00998901234567',
+    '',
+    null
+  ]) {
+    assert.equal(normalizeUzbekPhoneNumber(invalid), null, `Should reject ${invalid}`);
+    assert.equal(isValidUzbekPhoneNumber(invalid), false, `Should reject ${invalid}`);
+  }
+
+  const tmpDir = makeTempDir();
+  try {
+    const nowTime = new Date('2026-05-03T10:00:00Z');
+    const app = createBot({
+      token: 'TEST_TOKEN_PHONE',
+      TelegrafClass: MockTelegraf,
+      studentsData: SYNTHETIC_STUDENTS,
+      questionPool: TEST_QUESTION_POOL,
+      usersFile: path.join(tmpDir, 'users.json'),
+      progressDir: path.join(tmpDir, 'progress'),
+      dailyLimit: 10,
+      resetTimezone: 'Asia/Tashkent',
+      authorizedUser: 'RM_money_minded',
+      now: () => nowTime
+    });
+
+    const { bot, storage } = app;
+    const student = { id: 7101, username: 'uz_student', first_name: 'Sarvar' };
+
+    // 1. Start verification -> Step 1 asks for +998 only
+    let m = makeMockCtx({ from: student, text: '/start' });
+    await bot.dispatchCommand('start', m.ctx);
+    assert.match(m.replies[0].text, /\+998/);
+
+    // 2. Typing "+998901234567" as text must NOT bypass native contact share
+    m = makeMockCtx({ from: student, text: '+998901234567' });
+    await bot.dispatchEvent('text', m.ctx);
+    assert.match(m.replies[0].text, /Share Phone Number/i);
+    assert.equal(storage.getUser(7101).phone_number, null);
+
+    // 3. Sharing own US (+1) or Russian (+7) Telegram contact is rejected & NOT saved
+    for (const foreign of ['+12025550123', '79161234567', '+447911123456']) {
+      m = makeMockCtx({ from: student, contact: { user_id: 7101, phone_number: foreign } });
+      await bot.dispatchEvent('contact', m.ctx);
+      assert.match(m.replies[0].text, /Only real Uzbekistan phone numbers starting with \+998/i);
+      assert.equal(storage.getUser(7101).phone_number, null);
+    }
+
+    // 4. Forwarding someone else's +998 contact is rejected
+    m = makeMockCtx({ from: student, contact: { user_id: 9999, phone_number: '+998901234567' } });
+    await bot.dispatchEvent('contact', m.ctx);
+    assert.match(m.replies[0].text, /share your own phone number/i);
+    assert.equal(storage.getUser(7101).phone_number, null);
+
+    // 5. Sharing own Telegram +998 contact (even without leading "+") succeeds & stores canonical "+998..."
+    m = makeMockCtx({ from: student, contact: { user_id: 7101, phone_number: '998901234567' } });
+    await bot.dispatchEvent('contact', m.ctx);
+    assert.match(m.replies[0].text, /Step 2\/3/);
+    assert.equal(storage.getUser(7101).phone_number, '+998901234567');
+
+    // 6. Existing verified user with a foreign phone number is blocked from /quiz until confirming +998
+    const legacyForeign = { id: 7102, username: 'legacy_foreign', first_name: 'Legacy' };
+    storage.upsertUser(
+      legacyForeign,
+      {
+        verified: true,
+        student_id: 'DEMO1001',
+        verified_full_name: 'QODIROVA XADICHA',
+        phone_number: '+12025550123'
+      },
+      nowTime
+    );
+    m = makeMockCtx({ from: legacyForeign, text: '/quiz', chatMemberStatus: 'member' });
+    await bot.dispatchCommand('quiz', m.ctx);
+    assert.match(m.replies[0].text, /Only real Uzbekistan phone numbers starting with \+998/i);
+
+    // Once legacy user shares real +998 contact, they are unblocked
+    m = makeMockCtx({ from: legacyForeign, contact: { user_id: 7102, phone_number: '+998911234567' } });
+    await bot.dispatchEvent('contact', m.ctx);
+    assert.match(m.replies[0].text, /Uzbekistan phone number \(\+998\) verified/i);
+    assert.equal(storage.getUser(7102).phone_number, '+998911234567');
+
+    m = makeMockCtx({ from: legacyForeign, text: '/quiz', chatMemberStatus: 'member' });
+    await bot.dispatchCommand('quiz', m.ctx);
+    assert.match(m.replies[0].text, /Starting Chemistry Quiz/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

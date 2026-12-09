@@ -84,6 +84,31 @@ function normalizeStudentId(raw) {
 }
 
 /**
+ * Normalize and strictly validate an Uzbekistan phone number (+998 followed by 9 digits).
+ * Telegram Bot API may deliver `contact.phone_number` either with a leading "+"
+ * ("+998901234567") or without it ("998901234567").
+ * Returns canonical E.164 "+998XXXXXXXXX" when valid, or null for any foreign/invalid number.
+ */
+function normalizeUzbekPhoneNumber(raw) {
+  if (raw === null || raw === undefined) return null;
+  let cleaned = String(raw).trim().replace(/[\s\-()]+/g, '');
+  if (!cleaned) return null;
+
+  if (cleaned.startsWith('998') && !cleaned.startsWith('+')) {
+    cleaned = `+${cleaned}`;
+  }
+
+  if (!/^\+998\d{9}$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function isValidUzbekPhoneNumber(raw) {
+  return normalizeUzbekPhoneNumber(raw) !== null;
+}
+
+/**
  * Transliterate Cyrillic characters (Russian & Uzbek Cyrillic) into Latin uppercase.
  */
 function transliterateCyrillic(str) {
@@ -651,6 +676,8 @@ module.exports = {
   DEFAULT_STUDENTS_FILE,
   loadStudents,
   normalizeStudentId,
+  normalizeUzbekPhoneNumber,
+  isValidUzbekPhoneNumber,
   normalizeNameTokens,
   phoneticKey,
   damerauLevenshtein,

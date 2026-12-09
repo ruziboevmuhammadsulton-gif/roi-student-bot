@@ -10,6 +10,8 @@ const {
   DEFAULT_STUDENTS_FILE,
   loadStudents,
   normalizeStudentId,
+  normalizeUzbekPhoneNumber,
+  isValidUzbekPhoneNumber,
   verifyStudent
 } = require('./src/verifier');
 const {
@@ -193,7 +195,7 @@ function createBot(options = {}) {
     const user = ctx.from;
     const storedUser = await storage.upsertUser(user, {}, now());
 
-    if (storedUser.verified) {
+    if (storedUser.verified && isValidUzbekPhoneNumber(storedUser.phone_number)) {
       regStates.delete(user.id);
       return ctx.reply(
         `✅ You are already verified!\n\n` +
@@ -207,11 +209,12 @@ function createBot(options = {}) {
 
     const prefix = introText ? `${introText}\n\n` : '';
 
-    if (!storedUser.phone_number) {
+    if (!isValidUzbekPhoneNumber(storedUser.phone_number)) {
       regStates.set(user.id, { step: 'AWAITING_PHONE' });
       return ctx.reply(
-        `${prefix}Step 1/3 — Phone Verification:\n` +
-          `Please share your own phone number using the button below.\n` +
+        `${prefix}Step 1/3 — Phone Verification (+998 only):\n` +
+          `Please share your own real Uzbekistan phone number (+998...) using the button below.\n` +
+          `Foreign phone numbers are not accepted.\n` +
           `(Send /cancel anytime to stop.)`,
         Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
           .oneTime()
@@ -365,6 +368,18 @@ function createBot(options = {}) {
       return startVerificationFlow(
         ctx,
         '🔒 You must verify your Student ID before taking a chemistry quiz.'
+      );
+    }
+
+    // 1b. Must have a confirmed real Uzbekistan (+998) phone number
+    if (!storedUser.is_allowed && !isValidUzbekPhoneNumber(storedUser.phone_number)) {
+      regStates.set(ctx.from.id, { step: 'AWAITING_PHONE' });
+      return ctx.reply(
+        '🔒 Only real Uzbekistan phone numbers starting with +998 are allowed.\n' +
+          'Please confirm your own +998 phone number using the button below to continue.',
+        Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
+          .oneTime()
+          .resize()
       );
     }
 
@@ -641,15 +656,35 @@ function createBot(options = {}) {
     const contact = ctx.message.contact;
     const user = ctx.from;
 
-    if (!contact || contact.user_id !== user.id) {
-      return ctx.reply('❌ Please share your own phone number using the button below.');
+    if (!contact || !contact.phone_number || contact.user_id !== user.id) {
+      return ctx.reply(
+        '❌ Please share your own phone number (+998) using the "📱 Share Phone Number" button below.',
+        Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
+          .oneTime()
+          .resize()
+      );
     }
 
-    const updated = await storage.upsertUser(user, { phone_number: contact.phone_number }, now());
+    const normalizedPhone = normalizeUzbekPhoneNumber(contact.phone_number);
+    if (!normalizedPhone) {
+      regStates.set(user.id, { step: 'AWAITING_PHONE' });
+      return ctx.reply(
+        '❌ Only real Uzbekistan phone numbers starting with +998 are allowed.\n' +
+          'Foreign or invalid phone numbers are not accepted. Please use a Telegram account registered with your own +998 number and tap "📱 Share Phone Number".',
+        Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
+          .oneTime()
+          .resize()
+      );
+    }
+
+    const updated = await storage.upsertUser(user, { phone_number: normalizedPhone }, now());
 
     if (updated.verified) {
       regStates.delete(user.id);
-      return ctx.reply('✅ Phone number updated!', Markup.removeKeyboard());
+      return ctx.reply(
+        '✅ Uzbekistan phone number (+998) verified! You can now run /quiz to start practicing.',
+        Markup.removeKeyboard()
+      );
     }
 
     regStates.set(user.id, { step: 'AWAITING_STUDENT_ID' });
@@ -673,7 +708,7 @@ function createBot(options = {}) {
 
     if (state.step === 'AWAITING_PHONE') {
       return ctx.reply(
-        '📱 Please tap the "Share Phone Number" button below (or send /cancel to stop).',
+        '📱 Please tap the "Share Phone Number" button below to confirm your own real +998 number (typing a number manually is not allowed; send /cancel to stop).',
         Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
           .oneTime()
           .resize()

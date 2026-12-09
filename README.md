@@ -27,7 +27,7 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
 ## Key Features
 
 - **3-Step Student Verification:**
-  1. Own phone number verification via Telegram contact button (rejects forwarded contacts).
+  1. Own real Uzbekistan phone number (`+998` only, 9 local digits) confirmed via Telegram's native contact-share button (rejects forwarded contacts, manual text entry, and foreign country codes).
   2. Strict exact **Student ID** check against the authorized roster.
   3. Transliteration- and typo-tolerant **Full Name** verification (`src/verifier.js`):
      - Supports Latin and Uzbek/Russian Cyrillic input.
