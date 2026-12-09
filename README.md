@@ -44,7 +44,8 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
   - `/stats` — Cohort overview, total answered/correct/wrong, overall accuracy, average solved & correct per active student, mean & median student accuracy, and top 5 performers
   - `/students [page]` (alias `/leaderboard`) — Paginated ranked list of all users, Student IDs, scores, accuracy %, and today's usage
   - `/today` — Active students today & daily average
-  - `/student <student_id | @username | tg_id | name>` — Detailed student report & recent answer streak
+  - `/info <student_id | @username | phone | tg_id | name>` (aliases: `/find`, `/whois`, `/student`) — Confidential lookup across both bot users and the official student roster, including phone/username/ID, scores, accuracy, and recent streak (admins can also forward a user's message directly in DM)
+  - `/group <group_code>` — Group-level adoption, average accuracy, and member scores
   - `/export_stats` — Download a UTF-8 CSV spreadsheet of all students and summary averages
   - `/users`, `/get_progress <user_id>` (strict numeric ID validation), and `/unlink <student_id>`
 

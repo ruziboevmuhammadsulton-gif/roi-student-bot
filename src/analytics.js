@@ -1,7 +1,7 @@
 'use strict';
 
 const { DEFAULT_TIMEZONE, getDateInTimezone } = require('./storage');
-const { normalizeStudentId } = require('./verifier');
+const { normalizeStudentId, normalizeNameTokens } = require('./verifier');
 
 const DEFAULT_PAGE_SIZE = 15;
 
@@ -173,7 +173,7 @@ function formatStatsMessage(stats) {
 
   lines.push(
     '',
-    'Commands: /students · /today · /student <id|@user> · /export_stats · /admin'
+    'Commands: /info <id|@user|phone|name> · /students · /today · /group <code> · /export_stats · /admin'
   );
 
   return lines.join('\n');
@@ -216,7 +216,7 @@ function formatStudentsPage(stats, { page = 1, pageSize = DEFAULT_PAGE_SIZE, dai
     const nextHint = safePage < totalPages ? `Send /students ${safePage + 1} for next page.` : '';
     lines.push('', nextHint || `Use /students <1-${totalPages}> to switch pages.`);
   }
-  lines.push('Tip: /student <student_id | @username | tg_id> for full details, /export_stats for CSV.');
+  lines.push('Tip: /info <student_id | @username | phone | name> for full details, /export_stats for CSV.');
 
   return lines.join('\n');
 }
@@ -253,8 +253,17 @@ function formatTodayMessage(stats, { dailyLimit = 10 } = {}) {
   return lines.join('\n');
 }
 
+function digitsOnly(raw) {
+  return String(raw || '').replace(/\D+/g, '');
+}
+
+function normalizedNameString(raw) {
+  return normalizeNameTokens(raw).join(' ');
+}
+
 /**
- * Find a student/user by Student ID, Telegram numeric ID, @username, or unique name substring.
+ * Find a bot user by Telegram ID, Student ID, @username, phone number (or last 4+ digits),
+ * or Latin/Cyrillic name match.
  */
 function findUserByQuery(rankedUsers, rawQuery) {
   const query = String(rawQuery || '').trim();
@@ -262,6 +271,7 @@ function findUserByQuery(rankedUsers, rawQuery) {
 
   const cleanedHandle = query.replace(/^@+/, '').toLowerCase();
   const normId = normalizeStudentId(query);
+  const queryDigits = digitsOnly(query);
 
   // 1. Exact numeric Telegram ID
   if (/^\d+$/.test(query)) {
@@ -281,11 +291,157 @@ function findUserByQuery(rankedUsers, rawQuery) {
   );
   if (byUsername) return { match: byUsername, matches: [byUsername] };
 
-  // 4. Case-insensitive name substring fallback
+  // 4. Phone number match (exact digits or suffix match with >= 4 digits)
+  if (queryDigits.length >= 4 && /^[\d+\s\-()]+$/.test(query)) {
+    const byPhone = rankedUsers.filter((u) => {
+      const pDigits = digitsOnly(u.phone_number);
+      if (!pDigits) return false;
+      return pDigits === queryDigits || pDigits.endsWith(queryDigits);
+    });
+    if (byPhone.length === 1) return { match: byPhone[0], matches: byPhone };
+    if (byPhone.length > 1) return { match: null, matches: byPhone.slice(0, 15) };
+  }
+
+  // 5. Case-insensitive + Cyrillic/Latin-normalized name or username substring
   const needle = query.toLowerCase();
-  const byName = rankedUsers.filter((u) => u.displayName.toLowerCase().includes(needle));
+  const normQuery = normalizedNameString(query);
+  const normQueryTokens = normalizeNameTokens(query);
+
+  const byName = rankedUsers.filter((u) => {
+    if (u.displayName.toLowerCase().includes(needle)) return true;
+    if (u.username && u.username.toLowerCase().includes(cleanedHandle)) return true;
+    if (normQuery) {
+      const normDisp = normalizedNameString(u.displayName);
+      if (normDisp.includes(normQuery)) return true;
+      if (normQueryTokens.length > 0) {
+        const dispTokens = normalizeNameTokens(u.displayName);
+        if (normQueryTokens.every((qt) => dispTokens.some((dt) => dt.includes(qt)))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+
   if (byName.length === 1) return { match: byName[0], matches: byName };
-  return { match: null, matches: byName.slice(0, 10) };
+  return { match: null, matches: byName.slice(0, 15) };
+}
+
+/**
+ * Search the official authorized roster (e.g., all 2,367 TTPU students) by Student ID or name
+ * so the admin can also look up students who have not started/verified the bot yet.
+ */
+function findRosterStudentsByQuery(studentsData, rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!query || !studentsData) return { match: null, matches: [] };
+
+  const students = Array.isArray(studentsData.students) ? studentsData.students : [];
+  const normId = normalizeStudentId(query);
+
+  // 1. Exact Student ID lookup
+  if (studentsData.byId && studentsData.byId.has(normId)) {
+    const found = studentsData.byId.get(normId);
+    return { match: found, matches: [found] };
+  }
+  const byIdExact = students.find((s) => normalizeStudentId(s.student_id) === normId);
+  if (byIdExact) return { match: byIdExact, matches: [byIdExact] };
+
+  // 2. Normalized name token / substring lookup (supports Latin & Cyrillic)
+  const normQuery = normalizedNameString(query);
+  const normQueryTokens = normalizeNameTokens(query);
+  if (!normQuery || normQuery.length < 2) return { match: null, matches: [] };
+
+  const matches = students.filter((s) => {
+    const fullNorm = normalizedNameString(s.full_name);
+    if (fullNorm.includes(normQuery)) return true;
+    if (normQueryTokens.length > 0) {
+      const sTokens = normalizeNameTokens(s.full_name);
+      return normQueryTokens.every((qt) => sTokens.some((st) => st.includes(qt)));
+    }
+    return false;
+  });
+
+  if (matches.length === 1) return { match: matches[0], matches };
+  return { match: null, matches: matches.slice(0, 15) };
+}
+
+function formatRosterStudentMessage(student) {
+  const lines = [
+    '🔎 Confidential Roster Lookup',
+    '',
+    `Name: ${student.full_name}`,
+    `Student ID: ${student.student_id}`,
+    `Bot Status: ⏳ Has not verified/used the bot yet`
+  ];
+  if (student.group) lines.push(`Group: ${student.group}`);
+  if (student.faculty) lines.push(`Faculty: ${student.faculty}`);
+  if (student.year) lines.push(`Study Year: ${student.year}`);
+  lines.push('', 'No Telegram account or quiz attempts are linked to this Student ID yet.');
+  return lines.join('\n');
+}
+
+function formatGroupReport(stats, studentsData, rawGroup, { dailyLimit = 10 } = {}) {
+  const needle = String(rawGroup || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!needle) {
+    return '⚠️ Usage: /group <group_code> (example: /group SE-26 or /group ME-25)';
+  }
+
+  const normalizeGroup = (g) => String(g || '').trim().toUpperCase().replace(/\s+/g, '');
+  const rosterStudents = (studentsData && Array.isArray(studentsData.students)
+    ? studentsData.students
+    : []
+  ).filter((s) => {
+    const g = normalizeGroup(s.group);
+    return g === needle || g.includes(needle);
+  });
+
+  const groupBotUsers = stats.ranked.filter((u) => {
+    const g = normalizeGroup(u.student_group);
+    return g === needle || g.includes(needle);
+  });
+
+  if (rosterStudents.length === 0 && groupBotUsers.length === 0) {
+    return `❌ No students found in group matching: ${rawGroup}`;
+  }
+
+  const verifiedCount = groupBotUsers.filter((u) => u.verified).length;
+  const activeTakers = groupBotUsers.filter((u) => u.totalSolved > 0);
+  const activeToday = groupBotUsers.filter((u) => u.isActiveToday).length;
+  const totalSolved = activeTakers.reduce((sum, u) => sum + u.totalSolved, 0);
+  const totalCorrect = activeTakers.reduce((sum, u) => sum + u.totalCorrect, 0);
+  const groupAcc = totalSolved > 0 ? (totalCorrect / totalSolved) * 100 : null;
+  const avgSolved = activeTakers.length > 0 ? totalSolved / activeTakers.length : 0;
+  const avgCorrect = activeTakers.length > 0 ? totalCorrect / activeTakers.length : 0;
+  const adoption =
+    rosterStudents.length > 0 ? `${round1((verifiedCount / rosterStudents.length) * 100).toFixed(1)}%` : 'N/A';
+
+  const lines = [
+    `🏫 Confidential Group Report: ${rawGroup.trim().toUpperCase()}`,
+    '',
+    `• Students in Roster: ${rosterStudents.length}`,
+    `• Verified in Bot: ${verifiedCount} (${adoption})`,
+    `• Solved ≥1 Question: ${activeTakers.length} | Active Today: ${activeToday}`,
+    `• Group Total: ${totalCorrect}/${totalSolved} correct (${formatPct(groupAcc)})`,
+    `• Avg / Active Student: ${formatNum(avgCorrect)} correct / ${formatNum(avgSolved)} solved`
+  ];
+
+  if (groupBotUsers.length > 0) {
+    lines.push('', '👥 Bot Users in This Group:');
+    groupBotUsers.slice(0, 25).forEach((u, idx) => {
+      const idTag = u.student_id ? ` [${u.student_id}]` : '';
+      const handleTag = u.username ? ` (@${u.username})` : '';
+      lines.push(
+        `${idx + 1}. ${u.displayName}${idTag}${handleTag} — ${u.totalCorrect}/${u.totalSolved} (${formatPct(u.accuracy)}) | Today: ${u.questionsToday}/${dailyLimit}`
+      );
+    });
+    if (groupBotUsers.length > 25) {
+      lines.push(`...and ${groupBotUsers.length - 25} more.`);
+    }
+  } else {
+    lines.push('', 'No students from this group have joined the bot yet.');
+  }
+
+  return lines.join('\n');
 }
 
 function summarizeRecentProgress(progressText, limit = 10) {
@@ -444,6 +600,9 @@ module.exports = {
   formatStudentsPage,
   formatTodayMessage,
   findUserByQuery,
+  findRosterStudentsByQuery,
+  formatRosterStudentMessage,
+  formatGroupReport,
   summarizeRecentProgress,
   formatStudentDetailMessage,
   escapeCsvCell,

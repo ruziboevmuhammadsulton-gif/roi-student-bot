@@ -188,6 +188,9 @@ function makeMockCtx({
   chat = { type: 'private' },
   text = '',
   contact = null,
+  forward_from = null,
+  forward_origin = null,
+  forward_sender_name = null,
   callbackData = null,
   chatMemberStatus = 'member',
   chatMemberError = null
@@ -202,7 +205,10 @@ function makeMockCtx({
     chat,
     message: {
       text,
-      contact
+      contact,
+      forward_from,
+      forward_origin,
+      forward_sender_name
     },
     callbackQuery: callbackData ? { data: callbackData } : undefined,
     telegram: {
@@ -982,7 +988,20 @@ test('analytics & admin confidentiality: averages, @RM_money_minded access, non-
     assert.equal(computed.medianStudentAccuracy, 65);
 
     // 1. Non-admin gets ZERO output across ALL confidential admin commands
-    for (const cmd of ['admin', 'stats', 'students', 'leaderboard', 'today', 'student', 'export_stats', 'users']) {
+    for (const cmd of [
+      'admin',
+      'stats',
+      'students',
+      'leaderboard',
+      'today',
+      'student',
+      'info',
+      'find',
+      'whois',
+      'group',
+      'export_stats',
+      'users'
+    ]) {
       const m = makeMockCtx({ from: regularStudent, text: `/${cmd} DEMO1001` });
       await bot.dispatchCommand(cmd, m.ctx);
       assert.equal(m.replies.length, 0, `Non-admin should be silently ignored on /${cmd}`);
@@ -1025,6 +1044,56 @@ test('analytics & admin confidentiality: averages, @RM_money_minded access, non-
     assert.match(m.replies[0].text, /QODIROVA XADICHA/);
     assert.match(m.replies[0].text, /Correct: 8 \| Wrong: 2/);
     assert.match(m.replies[0].text, /Last 2 Answers \(1\/2\): ✅❌/);
+
+    // /info by phone number, last 4 digits, @username, and Cyrillic surname
+    m = makeMockCtx({ from: adminUser, text: '/info +998901110001' });
+    await bot.dispatchCommand('info', m.ctx);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+    assert.match(m.replies[0].text, /\+998901110001/);
+
+    m = makeMockCtx({ from: adminUser, text: '/find 0001' });
+    await bot.dispatchCommand('find', m.ctx);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+
+    m = makeMockCtx({ from: adminUser, text: '/whois @bob_chem' });
+    await bot.dispatchCommand('whois', m.ctx);
+    assert.match(m.replies[0].text, /KARIMOV BEKHRUZ/);
+    assert.match(m.replies[0].text, /Correct: 3 \| Wrong: 3/);
+
+    m = makeMockCtx({ from: adminUser, text: '/info Қодирова' });
+    await bot.dispatchCommand('info', m.ctx);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+
+    // /info on a roster student who has NOT started/verified the bot yet
+    m = makeMockCtx({ from: adminUser, text: '/info DEMO1003' });
+    await bot.dispatchCommand('info', m.ctx);
+    assert.match(m.replies[0].text, /O'KTAMOV SARVAR/);
+    assert.match(m.replies[0].text, /Has not verified\/used the bot yet/i);
+
+    // /group report
+    m = makeMockCtx({ from: adminUser, text: '/group DEMO-23' });
+    await bot.dispatchCommand('group', m.ctx);
+    assert.match(m.replies[0].text, /Students in Roster: 1/);
+    assert.match(m.replies[0].text, /Verified in Bot: 1 \(100\.0%\)/);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+
+    // Admin forwarding a user's message returns that user's confidential report; non-admin gets nothing
+    m = makeMockCtx({
+      from: adminUser,
+      text: 'forwarded text',
+      forward_from: regularStudent
+    });
+    await bot.dispatchEvent('text', m.ctx);
+    assert.match(m.replies[0].text, /QODIROVA XADICHA/);
+    assert.match(m.replies[0].text, /Correct: 8 \| Wrong: 2/);
+
+    m = makeMockCtx({
+      from: regularStudent,
+      text: 'forwarded text',
+      forward_from: { id: 6002, username: 'bob_chem', first_name: 'Bob' }
+    });
+    await bot.dispatchEvent('text', m.ctx);
+    assert.equal(m.replies.length, 0);
 
     m = makeMockCtx({ from: adminUser, text: '/export_stats' });
     await bot.dispatchCommand('export_stats', m.ctx);

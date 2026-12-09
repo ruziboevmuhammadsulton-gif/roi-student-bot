@@ -36,6 +36,9 @@ const {
   formatStudentsPage,
   formatTodayMessage,
   findUserByQuery,
+  findRosterStudentsByQuery,
+  formatRosterStudentMessage,
+  formatGroupReport,
   formatStudentDetailMessage,
   buildStatsCsv
 } = require('./src/analytics');
@@ -435,11 +438,14 @@ function createBot(options = {}) {
 
     return ctx.reply(
       `🛡 Confidential Admin Console\n\n` +
-        `Analytics & Student Reports:\n` +
+        `User & Group Lookup:\n` +
+        `/info <id | @user | phone | name> — Full confidential report for any student/user (aliases: /find, /whois, /student)\n` +
+        `/group <group_code> — Group participation, average score & students list\n` +
+        `Tip: You can also forward any user's message here to inspect their profile & stats.\n\n` +
+        `Analytics & Exports:\n` +
         `/stats — Overall usage, averages, median accuracy & top 5\n` +
         `/students [page] — Ranked list of all users, scores & accuracy\n` +
         `/today — Students active today & today's average\n` +
-        `/student <id | @user | name> — Full report & recent streak for one student\n` +
         `/export_stats — Download CSV spreadsheet of all students & averages\n\n` +
         `Raw Data & Management:\n` +
         `/users — Download raw users.json\n` +
@@ -485,40 +491,107 @@ function createBot(options = {}) {
     return ctx.reply(formatTodayMessage(stats, { dailyLimit: config.dailyLimit }));
   });
 
-  bot.command('student', async (ctx) => {
-    if (!(await requireAdminPrivate(ctx))) return;
-
-    const rawText = (ctx.message.text || '').trim();
-    const query = rawText.replace(/^\/student(?:@\w+)?\s*/i, '').trim();
-    if (!query) {
-      return ctx.reply('⚠️ Usage: /student <student_id | @username | telegram_id | name>');
-    }
-
-    const stats = await loadDetailedStats();
-    const { match, matches } = findUserByQuery(stats.ranked, query);
-
-    if (!match) {
-      if (matches.length > 1) {
-        const list = matches
-          .map((u) => `• ${u.displayName}${u.student_id ? ` [${u.student_id}]` : ''} (ID: ${u.id})`)
-          .join('\n');
-        return ctx.reply(
-          `Multiple users matched "${query}". Please specify the Student ID or Telegram ID:\n\n${list}`
-        );
-      }
-      return ctx.reply(`❌ No user found matching: ${query}`);
-    }
-
+  async function replyWithUserDetail(ctx, matchedUser, today) {
     const progressText = await Promise.resolve()
-      .then(() => storage.getProgressText(match.id))
+      .then(() => storage.getProgressText(matchedUser.id))
       .catch(() => null);
     return ctx.reply(
-      formatStudentDetailMessage(match, {
+      formatStudentDetailMessage(matchedUser, {
         dailyLimit: config.dailyLimit,
-        today: stats.today,
+        today,
         progressText
       })
     );
+  }
+
+  async function handleUserInfoLookup(ctx) {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const rawText = (ctx.message.text || '').trim();
+    const query = rawText.replace(/^\/(?:info|student|whois|find)(?:@\w+)?\s*/i, '').trim();
+    if (!query) {
+      return ctx.reply(
+        '⚠️ Usage: /info <student_id | @username | phone | telegram_id | name>\n\n' +
+          'Examples:\n' +
+          '• /info U12345\n' +
+          '• /info @username\n' +
+          '• /info +998901234567\n' +
+          '• /info Karimov\n' +
+          '• Or forward a user\'s message directly to me here.'
+      );
+    }
+
+    const stats = await loadDetailedStats();
+    const botLookup = findUserByQuery(stats.ranked, query);
+
+    if (botLookup.match) {
+      return replyWithUserDetail(ctx, botLookup.match, stats.today);
+    }
+
+    if (botLookup.matches.length > 1) {
+      const list = botLookup.matches
+        .map(
+          (u) =>
+            `• ${u.displayName}${u.student_id ? ` [${u.student_id}]` : ''} ` +
+            `— ${u.totalCorrect}/${u.totalSolved} (ID: ${u.id})`
+        )
+        .join('\n');
+      return ctx.reply(
+        `Multiple bot users matched "${query}". Please specify the Student ID or Telegram ID:\n\n${list}`
+      );
+    }
+
+    // Fallback: search the complete official student roster (even if they haven't used the bot yet)
+    const rosterLookup = findRosterStudentsByQuery(studentsData, query);
+    if (rosterLookup.match) {
+      // Double-check whether this roster Student ID is actually linked to a bot user
+      const linked = stats.ranked.find(
+        (u) =>
+          u.student_id &&
+          normalizeStudentId(u.student_id) === normalizeStudentId(rosterLookup.match.student_id)
+      );
+      if (linked) {
+        return replyWithUserDetail(ctx, linked, stats.today);
+      }
+      return ctx.reply(formatRosterStudentMessage(rosterLookup.match));
+    }
+
+    if (rosterLookup.matches.length > 1) {
+      const botByStudentId = new Map(
+        stats.ranked
+          .filter((u) => u.student_id)
+          .map((u) => [normalizeStudentId(u.student_id), u])
+      );
+      const list = rosterLookup.matches
+        .map((s) => {
+          const linked = botByStudentId.get(normalizeStudentId(s.student_id));
+          const status = linked
+            ? `✅ Bot: ${linked.totalCorrect}/${linked.totalSolved}`
+            : '⏳ Not in bot';
+          const grp = s.group ? ` (${s.group})` : '';
+          return `• ${s.full_name} [${s.student_id}]${grp} — ${status}`;
+        })
+        .join('\n');
+      return ctx.reply(
+        `Multiple students matched "${query}". Send /info <STUDENT_ID> for full details:\n\n${list}`
+      );
+    }
+
+    return ctx.reply(`❌ No bot user or roster student found matching: ${query}`);
+  }
+
+  bot.command('info', handleUserInfoLookup);
+  bot.command('student', handleUserInfoLookup);
+  bot.command('whois', handleUserInfoLookup);
+  bot.command('find', handleUserInfoLookup);
+
+  bot.command('group', async (ctx) => {
+    if (!(await requireAdminPrivate(ctx))) return;
+
+    const rawText = (ctx.message.text || '').trim();
+    const groupQuery = rawText.replace(/^\/group(?:@\w+)?\s*/i, '').trim();
+    const stats = await loadDetailedStats();
+    return ctx.reply(formatGroupReport(stats, studentsData, groupQuery, { dailyLimit: config.dailyLimit }));
   });
 
   bot.command('export_stats', async (ctx) => {
@@ -704,7 +777,47 @@ function createBot(options = {}) {
 
     const userId = ctx.from.id;
     const state = regStates.get(userId);
-    if (!state) return;
+    if (!state) {
+      // Admin convenience: forwarding any user's message to the bot in private DM returns their confidential report
+      const forwardedUser =
+        ctx.message.forward_from ||
+        (ctx.message.forward_origin &&
+        ctx.message.forward_origin.type === 'user' &&
+        ctx.message.forward_origin.sender_user
+          ? ctx.message.forward_origin.sender_user
+          : null);
+      const isHiddenForward =
+        !forwardedUser &&
+        (Boolean(ctx.message.forward_sender_name) ||
+          (ctx.message.forward_origin && ctx.message.forward_origin.type === 'hidden_user'));
+
+      if ((forwardedUser || isHiddenForward) && isAdmin(ctx.from)) {
+        if (ctx.chat && ctx.chat.type && ctx.chat.type !== 'private') return;
+        if (isHiddenForward) {
+          const senderName =
+            ctx.message.forward_sender_name ||
+            (ctx.message.forward_origin && ctx.message.forward_origin.sender_user_name) ||
+            '';
+          return ctx.reply(
+            `🔒 That user hides their Telegram ID on forwarded messages` +
+              (senderName ? ` (shown as "${senderName}")` : '') +
+              `.\nTry searching them with: /info ${senderName || '<student_id or @username>'}`
+          );
+        }
+        const stats = await loadDetailedStats();
+        const found = stats.ranked.find((u) => Number(u.id) === Number(forwardedUser.id));
+        if (!found) {
+          const display =
+            [forwardedUser.first_name, forwardedUser.last_name].filter(Boolean).join(' ') ||
+            (forwardedUser.username ? `@${forwardedUser.username}` : `User ${forwardedUser.id}`);
+          return ctx.reply(
+            `ℹ️ ${display} (ID: ${forwardedUser.id}${forwardedUser.username ? `, @${forwardedUser.username}` : ''}) has not started the bot yet.`
+          );
+        }
+        return replyWithUserDetail(ctx, found, stats.today);
+      }
+      return;
+    }
 
     if (state.step === 'AWAITING_PHONE') {
       return ctx.reply(
