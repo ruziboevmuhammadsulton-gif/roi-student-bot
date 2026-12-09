@@ -25,6 +25,11 @@ const {
   createSessionManager
 } = require('./src/quiz');
 const {
+  DEFAULT_EXAM_DURATION_SECONDS,
+  createExamManager
+} = require('./src/examManager');
+const { createWebAppServer } = require('./src/webapp');
+const {
   createSupabaseClient,
   loadQuestionsFromSupabase,
   loadStudentsFromSupabase,
@@ -67,9 +72,27 @@ function parseAdminIds(raw) {
     .filter((x) => /^\d+$/.test(x));
 }
 
+function normalizeWebAppUrl(raw) {
+  if (!raw) return '';
+  let str = String(raw).trim();
+  if (!str) return '';
+  if (!/^https?:\/\//i.test(str)) {
+    str = `https://${str}`;
+  }
+  return str.replace(/\/+$/, '');
+}
+
 function loadConfig(overrides = {}) {
   const dailyLimitRaw = overrides.dailyLimit ?? process.env.DAILY_LIMIT ?? '10';
   const dailyLimit = Math.max(1, Number.parseInt(dailyLimitRaw, 10) || 10);
+  const examMinutesRaw = overrides.examDurationMinutes ?? process.env.EXAM_DURATION_MINUTES ?? '45';
+  const examDurationMinutes = Math.max(1, Number.parseInt(examMinutesRaw, 10) || 45);
+  const portRaw = overrides.port ?? process.env.PORT ?? '3000';
+  const port = Number.parseInt(portRaw, 10) || 3000;
+  const rawWebAppUrl =
+    overrides.webAppUrl !== undefined
+      ? overrides.webAppUrl
+      : process.env.WEBAPP_URL || process.env.RAILWAY_PUBLIC_DOMAIN || '';
   const authorizedUserRaw =
     overrides.authorizedUsers ??
     overrides.authorizedUser ??
@@ -87,6 +110,10 @@ function loadConfig(overrides = {}) {
     authorizedUsers,
     adminIds: parseAdminIds(overrides.adminIds ?? process.env.ADMIN_IDS ?? ''),
     dailyLimit,
+    examDurationMinutes,
+    examDurationSeconds: examDurationMinutes * 60 || DEFAULT_EXAM_DURATION_SECONDS,
+    webAppUrl: normalizeWebAppUrl(rawWebAppUrl),
+    port,
     resetTimezone: overrides.resetTimezone ?? process.env.RESET_TIMEZONE ?? DEFAULT_TIMEZONE,
     dataDir: overrides.dataDir ?? process.env.DATA_DIR ?? '',
     supabaseUrl: overrides.supabaseUrl ?? process.env.SUPABASE_URL ?? '',
@@ -153,11 +180,51 @@ function createBot(options = {}) {
     idGenerator: options.idGenerator
   });
 
+  const examManager = createExamManager({
+    questionPool,
+    dailyLimit: config.dailyLimit,
+    durationSeconds: config.examDurationSeconds,
+    rng: options.rng,
+    idGenerator: options.examIdGenerator
+  });
+
   // In-memory registration state machine per Telegram user ID:
   // { step: 'AWAITING_PHONE' | 'AWAITING_STUDENT_ID' | 'AWAITING_FULL_NAME', studentId?: string }
   const regStates = new Map();
 
   const bot = new TelegrafClass(config.token);
+
+  async function checkChannelSubscriptionById(userId, storedUser, telegramClient = bot.telegram) {
+    if (storedUser && storedUser.is_allowed === true) {
+      return { ok: true };
+    }
+    try {
+      const member = await telegramClient.getChatMember(config.requiredChannel, userId);
+      if (member && VALID_MEMBER_STATUSES.includes(member.status)) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'NOT_MEMBER' };
+    } catch (err) {
+      console.error('Error checking channel subscription:', err.message || err);
+      return { ok: false, reason: 'API_ERROR' };
+    }
+  }
+
+  const webApp = createWebAppServer({
+    config,
+    storage,
+    examManager,
+    checkChannelSubscriptionById: (userId, storedUser) =>
+      checkChannelSubscriptionById(userId, storedUser, options.telegramClient || bot.telegram),
+    sendTelegramSummary:
+      options.sendTelegramSummary ||
+      (async (userId, text) => {
+        if (bot.telegram && typeof bot.telegram.sendMessage === 'function') {
+          await bot.telegram.sendMessage(userId, text, { protect_content: true });
+        }
+      }),
+    now
+  });
 
   function isAdmin(tgUser) {
     if (!tgUser) return false;
@@ -235,19 +302,7 @@ function createBot(options = {}) {
   }
 
   async function checkChannelSubscription(ctx, storedUser) {
-    if (storedUser && storedUser.is_allowed === true) {
-      return { ok: true };
-    }
-    try {
-      const member = await ctx.telegram.getChatMember(config.requiredChannel, ctx.from.id);
-      if (member && VALID_MEMBER_STATUSES.includes(member.status)) {
-        return { ok: true };
-      }
-      return { ok: false, reason: 'NOT_MEMBER' };
-    } catch (err) {
-      console.error('Error checking channel subscription:', err.message || err);
-      return { ok: false, reason: 'API_ERROR' };
-    }
+    return checkChannelSubscriptionById(ctx.from.id, storedUser, ctx.telegram);
   }
 
   async function sendCurrentQuestion(ctx, session) {
@@ -258,7 +313,10 @@ function createBot(options = {}) {
       Markup.button.callback(b.label, b.callbackData)
     );
 
-    await ctx.reply(formatted.text, Markup.inlineKeyboard([inlineButtons]));
+    await ctx.reply(formatted.text, {
+      ...Markup.inlineKeyboard([inlineButtons]),
+      protect_content: true
+    });
   }
 
   async function sendQuizSummary(ctx, score, total, updatedUser) {
@@ -275,9 +333,9 @@ function createBot(options = {}) {
       `🎉 Quiz Finished!\n\n` +
       `Score: ${score}/${total} (${percentage}%) — ${praise}\n` +
       `Remaining today: ${remaining} (resets 00:00 ${config.resetTimezone})\n\n` +
-      `Type /quiz to practice again or /profile to view your stats.`;
+      `Type /quiz for the ${config.examDurationMinutes}-min exam app, /practice for chat mode, or /profile to view your stats.`;
 
-    await ctx.reply(msg);
+    await ctx.reply(msg, { protect_content: true });
   }
 
   // -------------------- USER COMMANDS --------------------
@@ -293,12 +351,15 @@ function createBot(options = {}) {
 
     if (storedUser.verified) {
       regStates.delete(ctx.from.id);
+      const quizLine = config.webAppUrl
+        ? `/quiz — Open ${config.examDurationMinutes}-min Chemistry Exam App (all questions at once)\n/practice — Quick 1-by-1 chat quiz\n`
+        : `/quiz — Start a chemistry quiz\n/practice — Quick 1-by-1 chat quiz\n`;
       return ctx.reply(
         `🧪 Welcome back, ${storedUser.verified_full_name}!\n\n` +
           `Student ID: ${storedUser.student_id}\n` +
           `Daily Limit: ${config.dailyLimit} questions/day (resets at 00:00 ${config.resetTimezone}).\n\n` +
           `Commands:\n` +
-          `/quiz — Start a chemistry quiz\n` +
+          quizLine +
           `/profile — View your profile & daily quota` +
           adminHint,
         Markup.removeKeyboard()
@@ -362,28 +423,30 @@ function createBot(options = {}) {
     return ctx.reply(lines.join('\n'));
   });
 
-  bot.command('quiz', async (ctx) => {
+  async function validateQuizEligibility(ctx) {
     await storage.upsertUser(ctx.from, {}, now());
     const storedUser = await storage.syncDailyQuota(ctx.from.id, now());
 
     // 1. Must be verified student
     if (!storedUser.verified) {
-      return startVerificationFlow(
+      await startVerificationFlow(
         ctx,
         '🔒 You must verify your Student ID before taking a chemistry quiz.'
       );
+      return { ok: false };
     }
 
     // 1b. Must have a confirmed real Uzbekistan (+998) phone number
     if (!storedUser.is_allowed && !isValidUzbekPhoneNumber(storedUser.phone_number)) {
       regStates.set(ctx.from.id, { step: 'AWAITING_PHONE' });
-      return ctx.reply(
+      await ctx.reply(
         '🔒 Only real Uzbekistan phone numbers starting with +998 are allowed.\n' +
           'Please confirm your own +998 phone number using the button below to continue.',
         Markup.keyboard([[Markup.button.contactRequest('📱 Share Phone Number')]])
           .oneTime()
           .resize()
       );
+      return { ok: false };
     }
 
     regStates.delete(ctx.from.id);
@@ -392,18 +455,20 @@ function createBot(options = {}) {
     const sub = await checkChannelSubscription(ctx, storedUser);
     if (!sub.ok) {
       if (sub.reason === 'NOT_MEMBER') {
-        return ctx.reply(
+        await ctx.reply(
           `🔒 You must join our channel ${config.requiredChannel} to take the quiz.`,
           Markup.inlineKeyboard([
             [Markup.button.url('Join Channel', config.requiredChannelUrl)],
             [Markup.button.callback('✅ I have joined', 'check_subscription')]
           ])
         );
+        return { ok: false };
       }
-      return ctx.reply(
+      await ctx.reply(
         `⚠️ I cannot verify your subscription to ${config.requiredChannel} right now.\n` +
           `Please make sure the bot is an admin in the channel and try again.`
       );
+      return { ok: false };
     }
 
     // 3. Check daily quota (Asia/Tashkent)
@@ -412,11 +477,16 @@ function createBot(options = {}) {
       : Math.max(0, config.dailyLimit - storedUser.questions_today);
 
     if (!storedUser.is_allowed && remaining <= 0) {
-      return ctx.reply(
+      await ctx.reply(
         `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow!`
       );
+      return { ok: false };
     }
 
+    return { ok: true, storedUser, remaining };
+  }
+
+  async function startChatQuiz(ctx, remaining) {
     const quizCount = Math.min(config.dailyLimit, remaining);
     const session = sessionManager.startSession(ctx.from.id, quizCount);
     if (!session) {
@@ -426,9 +496,41 @@ function createBot(options = {}) {
     await ctx.reply(
       `🧪 Starting Chemistry Quiz! (${session.questions.length} question${
         session.questions.length === 1 ? '' : 's'
-      })`
+      })`,
+      { protect_content: true }
     );
     return sendCurrentQuestion(ctx, session);
+  }
+
+  bot.command('quiz', async (ctx) => {
+    const gate = await validateQuizEligibility(ctx);
+    if (!gate.ok) return;
+
+    if (config.webAppUrl) {
+      const qCount = Math.min(config.dailyLimit, gate.remaining);
+      return ctx.reply(
+        `🧪 Chemistry Proctored Exam Ready!\n\n` +
+          `• Questions: ${qCount}\n` +
+          `• Time Limit: ${config.examDurationMinutes} minutes\n` +
+          `• Submit all answers together & see the full correct answer key at the end\n` +
+          `• 🚨 Leaving/switching out of the exam app automatically finishes & submits your exam\n\n` +
+          `Tap the button below to launch the exam app (or send /practice for quick 1-by-1 chat mode).`,
+        {
+          ...Markup.inlineKeyboard([
+            [Markup.button.webApp(`🧪 Open ${config.examDurationMinutes}-Min Exam App`, config.webAppUrl)]
+          ]),
+          protect_content: true
+        }
+      );
+    }
+
+    return startChatQuiz(ctx, gate.remaining);
+  });
+
+  bot.command('practice', async (ctx) => {
+    const gate = await validateQuizEligibility(ctx);
+    if (!gate.ok) return;
+    return startChatQuiz(ctx, gate.remaining);
   });
 
   // -------------------- ADMIN COMMANDS (CONFIDENTIAL, PRIVATE DM ONLY) --------------------
@@ -704,11 +806,15 @@ function createBot(options = {}) {
     const updatedUser = await storage.recordAnswer(userId, res.isCorrect, now());
     await storage.logProgress(userId, res.question.id, res.isCorrect, now());
 
+    const correctAnswerText = `${res.correctOption.label.toUpperCase()}) ${res.correctOption.text}`;
+    const chosenAnswerText = res.selectedOption
+      ? `${res.selectedOption.label.toUpperCase()}) ${res.selectedOption.text}`
+      : '';
     const feedback = res.isCorrect
-      ? '✅ Correct!'
-      : `❌ Incorrect. The correct answer was ${res.correctOption.label.toUpperCase()}) ${res.correctOption.text}`;
+      ? `✅ Correct!\nAnswer: ${correctAnswerText}`
+      : `❌ Incorrect.\nYour answer: ${chosenAnswerText}\n✅ Correct answer: ${correctAnswerText}`;
 
-    await ctx.reply(feedback);
+    await ctx.reply(feedback, { protect_content: true });
     await ctx.answerCbQuery();
 
     const reachedCap = !updatedUser.is_allowed && updatedUser.questions_today >= config.dailyLimit;
@@ -913,6 +1019,8 @@ function createBot(options = {}) {
     studentsData,
     questionPool,
     sessionManager,
+    examManager,
+    webApp,
     regStates,
     isAdmin
   };
@@ -969,12 +1077,18 @@ async function bootstrapBot(options = {}) {
 
 if (require.main === module) {
   bootstrapBot()
-    .then(({ bot, config, storage, studentsData, questionPool }) => {
+    .then(({ bot, config, storage, studentsData, questionPool, webApp }) => {
       const backend = storage.backend === 'supabase' ? 'supabase' : 'local-file';
+      webApp.server.listen(config.port, '0.0.0.0', () => {
+        console.log(
+          `Exam Mini App server listening on port ${config.port} (url: ${config.webAppUrl || 'not set'}).`
+        );
+      });
+
       bot
         .launch(() => {
           console.log(
-            `Student Chemistry Bot running [backend: ${backend}] (${studentsData.total_students} authorized students, ${questionPool.length} questions, daily limit ${config.dailyLimit}, tz ${config.resetTimezone}).`
+            `Student Chemistry Bot running [backend: ${backend}] (${studentsData.total_students} authorized students, ${questionPool.length} questions, daily limit ${config.dailyLimit}, exam ${config.examDurationMinutes}m, tz ${config.resetTimezone}).`
           );
         })
         .catch((err) => {
@@ -982,8 +1096,16 @@ if (require.main === module) {
           process.exit(1);
         });
 
-      process.once('SIGINT', () => bot.stop('SIGINT'));
-      process.once('SIGTERM', () => bot.stop('SIGTERM'));
+      const shutdown = (sig) => {
+        try {
+          webApp.server.close();
+        } catch (_) {
+          // ignore
+        }
+        bot.stop(sig);
+      };
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
     })
     .catch((err) => {
       console.error('Failed to initialize bot:', err.message || err);
@@ -995,6 +1117,7 @@ module.exports = {
   createBot,
   bootstrapBot,
   loadConfig,
+  normalizeWebAppUrl,
   parseAdminIds,
   parseAdminUsernames
 };

@@ -35,10 +35,12 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
      - Uses Damerau-Levenshtein edit distance to accept small spelling typos while rejecting single-word guesses, mismatched names, and cross-student spoofing.
   4. **1 Student ID per Telegram Account** lock (enforced at both application and PostgreSQL unique-index level).
 - **Channel Membership Gate:** Verifies membership in the required Telegram channel (`@study_with_Roi`) before starting quizzes.
-- **10 Questions / Day Quiz Engine (`src/quiz.js`):**
-  - Unbiased Fisher-Yates question sampling.
-  - Daily quota resets at `00:00 Asia/Tashkent` (`UTC+5`).
-  - Session- and index-scoped callback buttons (`ans_<sessionId>_<qIdx>_<optIdx>`) with inline markup cleanup so old buttons can never be double-clicked.
+- **45-Minute Proctored Telegram Mini App Exam (`/quiz`) + Quick Chat Mode (`/practice`):**
+  - **Submit all questions at once** inside a mobile-first Telegram Mini App hosted directly on Railway with a strict **45-minute server-enforced timer**.
+  - **Auto-finish on leaving the app:** Switching apps, minimizing Telegram, or closing the Mini App automatically locks and submits the student's current answers (`left_app`).
+  - **Anti-copy & content protection:** Server-side answer keys (never sent to the client before submission), dynamic personal Student ID + Name watermark overlay, disabled text selection/copy/print/right-click, and `protect_content: true` on Telegram chat quiz messages.
+  - **Full Answer Review:** Displays the exact correct answer text for **every question** — even when the student answered correctly (both in the Mini App review screen and in `/practice` chat mode).
+  - Unbiased Fisher-Yates question sampling and `00:00 Asia/Tashkent` (`UTC+5`) daily quota reset.
 - **Confidential Admin Analytics (Private DM Only):**
   - `/admin` — Admin console menu
   - `/stats` — Cohort overview, total answered/correct/wrong, overall accuracy, average solved & correct per active student, mean & median student accuracy, and top 5 performers
@@ -56,9 +58,13 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
 ```
 .
 ├── bot.js                      # Main Telegraf bot & async Supabase/local bootstrap
+├── public/
+│   └── exam.html               # Proctored 45-min Telegram Mini App UI (watermark + auto-finish)
 ├── src/
 │   ├── analytics.js            # Confidential admin cohort averages, rankings & CSV export
-│   ├── verifier.js             # Strict ID + Cyrillic/transliteration/fuzzy name matcher
+│   ├── examManager.js          # Server-side 45-min timed exam state & grading engine
+│   ├── webapp.js               # Telegram initData HMAC auth & HTTP Mini App API server
+│   ├── verifier.js             # Strict ID, +998 phone & fuzzy Cyrillic/Latin name matcher
 │   ├── supabaseStore.js        # Locked Supabase loaders & async user/progress storage
 │   ├── storage.js              # Local atomic JSON storage (offline dev & unit tests)
 │   └── quiz.js                 # Fisher-Yates sampler & scoped callback session manager

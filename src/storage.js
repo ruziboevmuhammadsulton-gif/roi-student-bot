@@ -234,6 +234,42 @@ function createStorage(options = {}) {
     return filePath;
   }
 
+  function recordExamResults(telegramId, items, now = new Date()) {
+    const safeItems = Array.isArray(items) ? items : [];
+    const users = getUsers();
+    const idx = users.findIndex((u) => u.id === telegramId);
+    if (idx < 0) return null;
+
+    const today = getDateInTimezone(now, timeZone);
+    const current = users[idx];
+    const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
+    const correctDelta = safeItems.reduce((sum, item) => sum + (item.isCorrect ? 1 : 0), 0);
+
+    users[idx] = {
+      ...current,
+      last_quiz_date: today,
+      questions_today: questionsToday + safeItems.length,
+      total_solved: (current.total_solved || 0) + safeItems.length,
+      total_correct: (current.total_correct || 0) + correctDelta
+    };
+    saveUsers(users);
+
+    if (safeItems.length > 0) {
+      const filePath = getProgressFilePath(telegramId);
+      ensureProgressDir();
+      const iso = now.toISOString();
+      const block = safeItems
+        .map(
+          (item) =>
+            `Question ID: ${item.questionId}, Time: ${iso}, Correct: ${Boolean(item.isCorrect)}\n`
+        )
+        .join('');
+      fs.appendFileSync(filePath, block, 'utf8');
+    }
+
+    return users[idx];
+  }
+
   function getProgressText(userId) {
     const filePath = getProgressFilePath(userId);
     if (!fs.existsSync(filePath)) return null;
@@ -268,6 +304,7 @@ function createStorage(options = {}) {
     unlinkStudentId,
     syncDailyQuota,
     recordAnswer,
+    recordExamResults,
     getProgressFilePath,
     logProgress,
     getProgressText,

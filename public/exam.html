@@ -1,0 +1,1270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>ROI Chemistry — Proctored 45-Min Exam</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #071126;
+      --surface: #0e1d3b;
+      --surface-2: #14284e;
+      --border: rgba(103, 232, 249, 0.18);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      min-height: 100%;
+      background: radial-gradient(circle at top center, #122957 0%, var(--bg) 65%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    @media print {
+      body { display: none !important; }
+    }
+
+    /* Dynamic diagonal personal watermark across entire viewport */
+    #watermarkLayer {
+      position: fixed;
+      inset: -40%;
+      z-index: 900;
+      pointer-events: none;
+      display: none;
+      transform: rotate(-24deg);
+      opacity: 0.11;
+      overflow: hidden;
+      flex-wrap: wrap;
+      align-content: space-around;
+      justify-content: space-around;
+      gap: 44px 36px;
+      padding: 40px;
+    }
+
+    #watermarkLayer.active {
+      display: flex;
+    }
+
+    .wm-item {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      color: #7dd3fc;
+      white-space: nowrap;
+      text-transform: uppercase;
+    }
+
+    /* Instant anti-screenshot / anti-switch privacy curtain */
+    #privacyCurtain {
+      position: fixed;
+      inset: 0;
+      z-index: 2000;
+      background: #040917;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 28px;
+    }
+
+    #privacyCurtain.visible {
+      display: flex;
+    }
+
+    .curtain-card {
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      border-radius: 20px;
+      padding: 26px 22px;
+    }
+
+    .curtain-card h2 {
+      font-size: 20px;
+      color: #fda4af;
+      margin-bottom: 10px;
+    }
+
+    .curtain-card p {
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    /* In-DOM confirm modal (NEVER native window.confirm which causes window.blur!) */
+    #confirmModal {
+      position: fixed;
+      inset: 0;
+      z-index: 1500;
+      background: rgba(4, 9, 23, 0.78);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    #confirmModal.open {
+      display: flex;
+    }
+
+    .modal-box {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 22px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal-box h3 {
+      font-size: 18px;
+      margin-bottom: 8px;
+    }
+
+    .modal-box p {
+      font-size: 14px;
+      color: var(--muted);
+      margin-bottom: 18px;
+    }
+
+    .modal-actions {
+      display: flex;
+      gap: 10px;
+    }
+
+    .container {
+      position: relative;
+      z-index: 10;
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 16px 14px 104px;
+    }
+
+    .card {
+      background: rgba(14, 29, 59, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      margin-bottom: 14px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .brand-title {
+      font-size: 19px;
+      font-weight: 800;
+      letter-spacing: 0.3px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: rgba(34, 211, 238, 0.14);
+      color: var(--cyan);
+      border: 1px solid rgba(34, 211, 238, 0.28);
+    }
+
+    .badge.warn {
+      background: rgba(245, 158, 11, 0.15);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .badge.danger {
+      background: rgba(244, 63, 94, 0.16);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.4);
+    }
+
+    .badge.success {
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+
+    .student-meta {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+
+    .meta-tile {
+      background: rgba(20, 40, 78, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 12px;
+      padding: 10px 12px;
+    }
+
+    .meta-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--muted);
+    }
+
+    .meta-value {
+      font-size: 15px;
+      font-weight: 700;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .rules-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin: 14px 0 18px;
+      font-size: 14px;
+      color: #cbd5e1;
+    }
+
+    .rules-list li {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      background: rgba(15, 23, 42, 0.45);
+      border-radius: 12px;
+      padding: 10px 12px;
+      border: 1px solid rgba(148, 163, 184, 0.12);
+    }
+
+    .rules-list li.strict {
+      border-color: rgba(244, 63, 94, 0.4);
+      background: rgba(244, 63, 94, 0.10);
+      color: #fecdd3;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      border: none;
+      border-radius: 14px;
+      padding: 14px 18px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+
+    .btn:active {
+      transform: scale(0.985);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #06b6d4 0%, #10b981 100%);
+      color: #042029;
+      box-shadow: 0 8px 24px rgba(16, 185, 129, 0.30);
+    }
+
+    .btn-secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-danger {
+      background: linear-gradient(135deg, #e11d48 0%, #f43f5e 100%);
+      color: #ffffff;
+    }
+
+    /* Sticky exam header */
+    .exam-header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: rgba(7, 17, 38, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      margin: -16px -14px 14px;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .timer-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 18px;
+      font-weight: 900;
+      font-variant-numeric: tabular-nums;
+      padding: 6px 12px;
+      border-radius: 12px;
+      background: rgba(34, 211, 238, 0.14);
+      color: var(--cyan);
+      border: 1px solid rgba(34, 211, 238, 0.35);
+    }
+
+    .timer-pill.warn {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .timer-pill.danger {
+      background: rgba(244, 63, 94, 0.22);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.55);
+      animation: pulse 1s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.65; }
+    }
+
+    .nav-pills {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+
+    .nav-pills::-webkit-scrollbar { display: none; }
+
+    .nav-pill {
+      flex: 0 0 auto;
+      min-width: 34px;
+      height: 32px;
+      border-radius: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: rgba(20, 40, 78, 0.7);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .nav-pill.answered {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: rgba(16, 185, 129, 0.65);
+      color: #6ee7b7;
+    }
+
+    .question-card {
+      scroll-margin-top: 118px;
+    }
+
+    .q-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .q-num {
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.9px;
+      color: var(--cyan);
+    }
+
+    .q-text {
+      font-size: 15.5px;
+      font-weight: 600;
+      margin-bottom: 14px;
+      white-space: pre-wrap;
+    }
+
+    .options-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .opt-btn {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      width: 100%;
+      text-align: left;
+      padding: 12px 13px;
+      border-radius: 13px;
+      border: 1.5px solid rgba(148, 163, 184, 0.22);
+      background: rgba(15, 23, 42, 0.45);
+      color: var(--text);
+      font-size: 14.5px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .opt-btn.selected {
+      border-color: var(--cyan);
+      background: rgba(34, 211, 238, 0.15);
+    }
+
+    .opt-letter {
+      flex: 0 0 26px;
+      height: 26px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12.5px;
+      font-weight: 800;
+      background: rgba(148, 163, 184, 0.18);
+      color: #e2e8f0;
+    }
+
+    .opt-btn.selected .opt-letter {
+      background: var(--cyan);
+      color: #042029;
+    }
+
+    /* Sticky bottom bar during exam */
+    .submit-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 120;
+      background: rgba(7, 17, 38, 0.96);
+      backdrop-filter: blur(10px);
+      border-top: 1px solid var(--border);
+      padding: 12px 14px;
+    }
+
+    .submit-bar-inner {
+      max-width: 720px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .submit-progress {
+      flex: 0 0 auto;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .submit-progress strong {
+      color: var(--text);
+    }
+
+    /* Review styles */
+    .score-hero {
+      text-align: center;
+      padding: 10px 0 6px;
+    }
+
+    .score-big {
+      font-size: 44px;
+      font-weight: 900;
+      background: linear-gradient(135deg, #38bdf8, #34d399);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      line-height: 1.1;
+    }
+
+    .review-opt {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      font-size: 14px;
+      border: 1px solid rgba(148, 163, 184, 0.15);
+      background: rgba(15, 23, 42, 0.35);
+      margin-top: 7px;
+    }
+
+    .review-opt.correct-opt {
+      border-color: rgba(16, 185, 129, 0.65);
+      background: rgba(16, 185, 129, 0.16);
+      color: #d1fae5;
+    }
+
+    .review-opt.wrong-opt {
+      border-color: rgba(244, 63, 94, 0.6);
+      background: rgba(244, 63, 94, 0.15);
+      color: #ffe4e6;
+    }
+
+    .answer-callout {
+      margin-top: 11px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      font-weight: 600;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      color: #a7f3d0;
+    }
+
+    .hidden { display: none !important; }
+    .center-msg { text-align: center; padding: 36px 16px; }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid rgba(34, 211, 238, 0.2);
+      border-top-color: var(--cyan);
+      border-radius: 50%;
+      margin: 0 auto 14px;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div id="watermarkLayer" aria-hidden="true"></div>
+
+  <div id="privacyCurtain" role="alert">
+    <div class="curtain-card">
+      <h2>🔒 Exam Protected &amp; Auto-Finished</h2>
+      <p id="curtainText">
+        Leaving or switching out of the exam screen automatically finishes and submits your current answers.
+      </p>
+    </div>
+  </div>
+
+  <div id="confirmModal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <h3 id="confirmTitle">Submit all answers?</h3>
+      <p id="confirmBody"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="confirmCancelBtn">Go Back</button>
+        <button type="button" class="btn btn-primary" id="confirmSubmitBtn">Submit Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="container">
+    <!-- Loading Screen -->
+    <section id="loadingView" class="card center-msg">
+      <div class="spinner"></div>
+      <div style="font-weight:700;">Verifying student session...</div>
+    </section>
+
+    <!-- Error / Gate Screen -->
+    <section id="errorView" class="card center-msg hidden">
+      <h2 style="font-size:20px;margin-bottom:10px;color:#fda4af;">Access Restricted</h2>
+      <p id="errorText" style="color:var(--muted);margin-bottom:18px;font-size:14.5px;"></p>
+      <a id="channelBtn" href="#" target="_blank" rel="noopener" class="btn btn-primary hidden" style="text-decoration:none;margin-bottom:10px;">
+        Join Required Channel
+      </a>
+      <button type="button" class="btn btn-secondary" id="errorCloseBtn">Close</button>
+    </section>
+
+    <!-- Pre-Exam Briefing Screen -->
+    <section id="briefingView" class="hidden">
+      <div class="card">
+        <div class="brand-row">
+          <div class="brand-title">🧪 ROI Chemistry Exam</div>
+          <span class="badge">Proctored Mode</span>
+        </div>
+
+        <div class="student-meta">
+          <div class="meta-tile">
+            <div class="meta-label">Student</div>
+            <div class="meta-value" id="briefName">—</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Student ID</div>
+            <div class="meta-value" id="briefId">—</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Questions Today</div>
+            <div class="meta-value" id="briefCount">—</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Time Limit</div>
+            <div class="meta-value" id="briefDuration">45:00</div>
+          </div>
+        </div>
+
+        <ul class="rules-list">
+          <li><span>📋</span><span><strong>Submit all at once:</strong> You can see all questions, switch freely between them, and submit everything together.</span></li>
+          <li><span>⏱</span><span><strong>45-minute strict timer:</strong> When the timer reaches 00:00, your answers are submitted automatically.</span></li>
+          <li class="strict"><span>🚨</span><span><strong>Do NOT leave the app:</strong> Switching apps, minimizing Telegram, or closing this window after starting will <strong>automatically finish and submit your exam immediately</strong>.</span></li>
+          <li><span>🔒</span><span><strong>Anti-copy &amp; watermark active:</strong> Your Student ID &amp; Name watermark is displayed across the exam. Full correct answers appear right after submission.</span></li>
+        </ul>
+
+        <button type="button" class="btn btn-primary" id="startExamBtn">🚀 Start 45-Minute Exam</button>
+        <button type="button" class="btn btn-secondary hidden" id="viewLastResultBtn" style="margin-top:10px;">📋 View Last Exam Review</button>
+        <p id="limitExhaustedNote" class="hidden" style="text-align:center;color:#fda4af;margin-top:12px;font-size:13.5px;font-weight:700;"></p>
+      </div>
+    </section>
+
+    <!-- Active Exam Screen -->
+    <section id="examView" class="hidden">
+      <div class="exam-header">
+        <div class="header-top">
+          <div>
+            <div style="font-size:12px;color:var(--muted);font-weight:700;">TIME REMAINING</div>
+            <div id="timerDisplay" class="timer-pill">45:00</div>
+          </div>
+          <div style="text-align:right;">
+            <span class="badge danger" style="margin-bottom:4px;">🔒 Stay in App</span>
+            <div id="saveStatus" style="font-size:11.5px;color:var(--muted);">Auto-saving...</div>
+          </div>
+        </div>
+        <div id="navPills" class="nav-pills"></div>
+      </div>
+
+      <div id="questionsContainer"></div>
+    </section>
+
+    <!-- Graded Review Screen -->
+    <section id="reviewView" class="hidden">
+      <div class="card">
+        <div class="brand-row">
+          <div class="brand-title">📊 Exam Results</div>
+          <span id="reviewReasonBadge" class="badge">Submitted</span>
+        </div>
+
+        <div class="score-hero">
+          <div id="reviewScoreBig" class="score-big">0/0</div>
+          <div id="reviewPercent" style="font-size:16px;font-weight:700;color:#cbd5e1;margin-top:4px;">0%</div>
+        </div>
+
+        <div class="student-meta">
+          <div class="meta-tile">
+            <div class="meta-label">Answered</div>
+            <div class="meta-value" id="reviewAnswered">0/0</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Time Used</div>
+            <div class="meta-value" id="reviewElapsed">0:00</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Remaining Today</div>
+            <div class="meta-value" id="reviewRemaining">—</div>
+          </div>
+          <div class="meta-tile">
+            <div class="meta-label">Student ID</div>
+            <div class="meta-value" id="reviewStudentId">—</div>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-primary" id="closeAppBtn" style="margin-top:8px;">Done &amp; Return to Bot</button>
+      </div>
+
+      <div id="reviewList"></div>
+    </section>
+  </div>
+
+  <!-- Sticky Submit Bar (Exam Only) -->
+  <div id="submitBar" class="submit-bar hidden">
+    <div class="submit-bar-inner">
+      <div class="submit-progress">
+        Answered<br /><strong id="answeredCounter">0 / 0</strong>
+      </div>
+      <button type="button" class="btn btn-primary" id="openSubmitModalBtn">✅ Submit All Answers</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      const initData = tg ? tg.initData : '';
+
+      if (tg) {
+        tg.ready();
+        tg.expand();
+        if (typeof tg.enableClosingConfirmation === 'function') tg.enableClosingConfirmation();
+        if (typeof tg.disableVerticalSwipes === 'function') tg.disableVerticalSwipes();
+        if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#071126');
+        if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#071126');
+      }
+
+      const state = {
+        student: null,
+        dailyLimit: 10,
+        remainingToday: 0,
+        resetTimezone: 'Asia/Tashkent',
+        examDurationSeconds: 2700,
+        exam: null,
+        lastResult: null,
+        answers: {},
+        proctorArmed: false,
+        submitting: false,
+        finished: false,
+        timerHandle: null,
+        blurTimer: null
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function showView(viewId) {
+        for (const id of ['loadingView', 'errorView', 'briefingView', 'examView', 'reviewView']) {
+          $(id).classList.toggle('hidden', id !== viewId);
+        }
+        $('submitBar').classList.toggle('hidden', viewId !== 'examView');
+      }
+
+      function formatClock(totalSeconds) {
+        const clamped = Math.max(0, Math.floor(totalSeconds));
+        const mins = Math.floor(clamped / 60);
+        const secs = clamped % 60;
+        return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      }
+
+      function renderWatermark(student) {
+        const layer = $('watermarkLayer');
+        if (!student) {
+          layer.classList.remove('active');
+          return;
+        }
+        const stamp = `${student.studentId || 'TTPU'} • ${student.fullName || 'STUDENT'} • #${student.telegramId}`;
+        layer.innerHTML = '';
+        for (let i = 0; i < 42; i += 1) {
+          const span = document.createElement('span');
+          span.className = 'wm-item';
+          span.textContent = stamp;
+          layer.appendChild(span);
+        }
+        layer.classList.add('active');
+      }
+
+      function showError(msg, channelUrl) {
+        $('errorText').textContent = msg;
+        const chBtn = $('channelBtn');
+        if (channelUrl) {
+          chBtn.href = channelUrl;
+          chBtn.classList.remove('hidden');
+        } else {
+          chBtn.classList.add('hidden');
+        }
+        showView('errorView');
+      }
+
+      async function apiPost(endpoint, payload, { keepalive = false } = {}) {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData, ...payload }),
+          keepalive
+        });
+        const data = await resp.json().catch(() => ({ ok: false, error: 'Server communication error.' }));
+        return { status: resp.status, data };
+      }
+
+      function renderBriefing() {
+        const s = state.student;
+        renderWatermark(s);
+        $('briefName').textContent = s.fullName || 'Student';
+        $('briefId').textContent = s.studentId || 'Verified';
+        $('briefCount').textContent = `${state.remainingToday} / ${state.dailyLimit}`;
+        $('briefDuration').textContent = formatClock(state.examDurationSeconds);
+
+        const startBtn = $('startExamBtn');
+        const note = $('limitExhaustedNote');
+        const lastBtn = $('viewLastResultBtn');
+        if (state.lastResult) {
+          lastBtn.classList.remove('hidden');
+        } else {
+          lastBtn.classList.add('hidden');
+        }
+        if (!s.isAllowed && state.remainingToday <= 0) {
+          startBtn.disabled = true;
+          note.textContent = `Daily limit reached (${state.dailyLimit}/${state.dailyLimit}). Resets at 00:00 ${state.resetTimezone}.`;
+          note.classList.remove('hidden');
+        } else {
+          startBtn.disabled = false;
+          note.classList.add('hidden');
+        }
+        showView('briefingView');
+      }
+
+      function updateCountersAndPills() {
+        if (!state.exam) return;
+        const total = state.exam.questions.length;
+        const answered = Object.keys(state.answers).length;
+        $('answeredCounter').textContent = `${answered} / ${total}`;
+
+        const pills = $('navPills').querySelectorAll('.nav-pill');
+        pills.forEach((pill, idx) => {
+          pill.classList.toggle('answered', state.answers[idx] !== undefined);
+        });
+      }
+
+      function renderActiveExam(exam) {
+        state.exam = exam;
+        state.answers = { ...(exam.draftAnswers || {}) };
+        state.finished = false;
+        renderWatermark(state.student);
+
+        const navPills = $('navPills');
+        navPills.innerHTML = '';
+        exam.questions.forEach((_, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'nav-pill';
+          btn.textContent = String(idx + 1);
+          btn.addEventListener('click', () => {
+            const target = document.getElementById(`q-card-${idx}`);
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          });
+          navPills.appendChild(btn);
+        });
+
+        const container = $('questionsContainer');
+        container.innerHTML = '';
+
+        exam.questions.forEach((q, qIdx) => {
+          const card = document.createElement('div');
+          card.className = 'card question-card';
+          card.id = `q-card-${qIdx}`;
+
+          const header = document.createElement('div');
+          header.className = 'q-header';
+          const num = document.createElement('div');
+          num.className = 'q-num';
+          num.textContent = `Question ${qIdx + 1} of ${exam.questions.length}`;
+          header.appendChild(num);
+
+          const textEl = document.createElement('div');
+          textEl.className = 'q-text';
+          textEl.textContent = q.text;
+
+          const optsWrap = document.createElement('div');
+          optsWrap.className = 'options-list';
+
+          q.options.forEach((opt) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'opt-btn';
+            if (state.answers[qIdx] === opt.index) btn.classList.add('selected');
+
+            const letter = document.createElement('span');
+            letter.className = 'opt-letter';
+            letter.textContent = opt.label;
+
+            const txt = document.createElement('span');
+            txt.textContent = opt.text;
+
+            btn.appendChild(letter);
+            btn.appendChild(txt);
+
+            btn.addEventListener('click', () => {
+              if (state.finished || state.submitting) return;
+              state.answers[qIdx] = opt.index;
+              optsWrap.querySelectorAll('.opt-btn').forEach((b) => b.classList.remove('selected'));
+              btn.classList.add('selected');
+              updateCountersAndPills();
+              syncDraftAnswers();
+            });
+
+            optsWrap.appendChild(btn);
+          });
+
+          card.appendChild(header);
+          card.appendChild(textEl);
+          card.appendChild(optsWrap);
+          container.appendChild(card);
+        });
+
+        updateCountersAndPills();
+        showView('examView');
+        startCountdown();
+        // Arm proctoring right after exam renders
+        state.proctorArmed = true;
+      }
+
+      async function syncDraftAnswers() {
+        if (!state.exam || state.finished || state.submitting) return;
+        $('saveStatus').textContent = 'Saving...';
+        try {
+          const { data } = await apiPost('/api/exam/save', {
+            examId: state.exam.examId,
+            answers: state.answers
+          });
+          if (data && data.finished && data.result) {
+            handleFinishedResult(data.result, data.remainingToday);
+            return;
+          }
+          $('saveStatus').textContent = 'Saved ✓';
+        } catch (_) {
+          $('saveStatus').textContent = 'Offline — will retry on submit';
+        }
+      }
+
+      function startCountdown() {
+        if (state.timerHandle) clearInterval(state.timerHandle);
+        const expiresMs = new Date(state.exam.expiresAt).getTime();
+
+        function tick() {
+          if (state.finished) {
+            clearInterval(state.timerHandle);
+            return;
+          }
+          const leftSec = Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000));
+          const el = $('timerDisplay');
+          el.textContent = formatClock(leftSec);
+          el.classList.remove('warn', 'danger');
+          if (leftSec <= 60) el.classList.add('danger');
+          else if (leftSec <= 300) el.classList.add('warn');
+
+          if (leftSec <= 0) {
+            clearInterval(state.timerHandle);
+            submitExamNow('timeout');
+          }
+        }
+
+        tick();
+        state.timerHandle = setInterval(tick, 1000);
+      }
+
+      function handleFinishedResult(result, remainingToday) {
+        state.finished = true;
+        state.proctorArmed = false;
+        state.submitting = false;
+        if (state.timerHandle) clearInterval(state.timerHandle);
+        $('confirmModal').classList.remove('open');
+        $('privacyCurtain').classList.remove('visible');
+
+        if (remainingToday !== undefined) state.remainingToday = remainingToday;
+        renderWatermark(state.student);
+
+        const reasonBadge = $('reviewReasonBadge');
+        reasonBadge.textContent = result.reasonLabel || 'Submitted';
+        reasonBadge.className = 'badge';
+        if (result.reason === 'left_app') reasonBadge.classList.add('danger');
+        else if (result.reason === 'timeout') reasonBadge.classList.add('warn');
+        else reasonBadge.classList.add('success');
+
+        $('reviewScoreBig').textContent = `${result.score}/${result.total}`;
+        $('reviewPercent').textContent = `${result.percentage}% Accuracy`;
+        $('reviewAnswered').textContent = `${result.answeredCount}/${result.total}`;
+        $('reviewElapsed').textContent = formatClock(result.elapsedSeconds || 0);
+        $('reviewRemaining').textContent =
+          state.student && state.student.isAllowed
+            ? 'Unlimited'
+            : `${state.remainingToday}/${state.dailyLimit}`;
+        $('reviewStudentId').textContent = (state.student && state.student.studentId) || '—';
+
+        const list = $('reviewList');
+        list.innerHTML = '';
+
+        (result.review || []).forEach((item) => {
+          const card = document.createElement('div');
+          card.className = 'card';
+
+          const top = document.createElement('div');
+          top.className = 'q-header';
+
+          const num = document.createElement('div');
+          num.className = 'q-num';
+          num.textContent = `Question ${item.index + 1}`;
+
+          const status = document.createElement('span');
+          status.className =
+            'badge ' + (item.isCorrect ? 'success' : item.selectedLabel ? 'danger' : 'warn');
+          status.textContent = item.isCorrect
+            ? '✅ Correct'
+            : item.selectedLabel
+              ? '❌ Incorrect'
+              : '⏭ Unanswered';
+
+          top.appendChild(num);
+          top.appendChild(status);
+
+          const qText = document.createElement('div');
+          qText.className = 'q-text';
+          qText.textContent = item.text;
+
+          card.appendChild(top);
+          card.appendChild(qText);
+
+          (item.options || []).forEach((opt) => {
+            const row = document.createElement('div');
+            row.className = 'review-opt';
+            const isCorrectOpt = opt.index === item.correctOffset;
+            const isSelectedOpt = item.selectedOffset === opt.index;
+
+            if (isCorrectOpt) row.classList.add('correct-opt');
+            else if (isSelectedOpt) row.classList.add('wrong-opt');
+
+            const prefix = document.createElement('strong');
+            prefix.textContent = `${opt.label})`;
+
+            const body = document.createElement('span');
+            let tag = '';
+            if (isCorrectOpt && isSelectedOpt) tag = '  ✅ (Your answer — Correct)';
+            else if (isCorrectOpt) tag = '  ✅ (Correct answer)';
+            else if (isSelectedOpt) tag = '  ❌ (Your answer)';
+            body.textContent = `${opt.text}${tag}`;
+
+            row.appendChild(prefix);
+            row.appendChild(body);
+            card.appendChild(row);
+          });
+
+          // Explicit full correct answer banner shown even when user got it RIGHT
+          const callout = document.createElement('div');
+          callout.className = 'answer-callout';
+          callout.textContent = `✅ Correct Answer: ${item.correctLabel}) ${item.correctText}`;
+          card.appendChild(callout);
+
+          list.appendChild(card);
+        });
+
+        showView('reviewView');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
+
+      async function submitExamNow(reason) {
+        if (!state.exam || state.finished || state.submitting) return;
+        state.submitting = true;
+        state.proctorArmed = false;
+        if (state.timerHandle) clearInterval(state.timerHandle);
+        $('confirmModal').classList.remove('open');
+
+        if (reason === 'left_app') {
+          $('curtainText').textContent =
+            'You left the exam screen — your answers have been automatically submitted and locked.';
+          $('privacyCurtain').classList.add('visible');
+        }
+
+        const payload = {
+          initData,
+          examId: state.exam.examId,
+          answers: state.answers,
+          reason
+        };
+
+        // For pagehide / leave events, also fire sendBeacon for instant delivery if tab closes
+        if (reason === 'left_app' && navigator.sendBeacon) {
+          try {
+            navigator.sendBeacon(
+              '/api/exam/submit',
+              new Blob([JSON.stringify(payload)], { type: 'text/plain;charset=UTF-8' })
+            );
+          } catch (_) {
+            // ignore
+          }
+        }
+
+        try {
+          const { data } = await apiPost(
+            '/api/exam/submit',
+            { examId: state.exam.examId, answers: state.answers, reason },
+            { keepalive: true }
+          );
+          if (data && data.ok && data.result) {
+            handleFinishedResult(data.result, data.remainingToday);
+            return;
+          }
+          state.submitting = false;
+          showError((data && data.error) || 'Could not submit exam. Please check the bot chat.');
+        } catch (_) {
+          state.submitting = false;
+          if (reason === 'left_app') {
+            $('curtainText').textContent =
+              'Exam auto-submitted when you left the app. Check @Roi_chem_bot chat for your score.';
+          } else {
+            showError('Network error while submitting. Please tap Submit again.');
+            state.proctorArmed = true;
+          }
+        }
+      }
+
+      // -------------------- PROCTORING & ANTI-COPY / SCREENSHOT DETERRENTS --------------------
+
+      function triggerLeaveAutoFinish() {
+        if (!state.proctorArmed || state.finished || state.submitting) return;
+        submitExamNow('left_app');
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          triggerLeaveAutoFinish();
+        }
+      });
+
+      window.addEventListener('pagehide', () => {
+        triggerLeaveAutoFinish();
+      });
+
+      window.addEventListener('beforeunload', () => {
+        triggerLeaveAutoFinish();
+      });
+
+      window.addEventListener('blur', () => {
+        if (!state.proctorArmed || state.finished || state.submitting) return;
+        clearTimeout(state.blurTimer);
+        state.blurTimer = setTimeout(() => {
+          if (!document.hasFocus() || document.hidden) {
+            triggerLeaveAutoFinish();
+          }
+        }, 160);
+      });
+
+      window.addEventListener('focus', () => {
+        clearTimeout(state.blurTimer);
+      });
+
+      if (tg && typeof tg.onEvent === 'function') {
+        tg.onEvent('deactivated', () => {
+          triggerLeaveAutoFinish();
+        });
+      }
+
+      // Block copy, cut, context menu, drag, PrintScreen & devtools shortcuts
+      for (const evt of ['contextmenu', 'copy', 'cut', 'dragstart', 'selectstart']) {
+        document.addEventListener(evt, (e) => e.preventDefault());
+      }
+
+      document.addEventListener('keydown', (e) => {
+        const k = (e.key || '').toLowerCase();
+        if (
+          k === 'printscreen' ||
+          k === 'f12' ||
+          ((e.ctrlKey || e.metaKey) && ['c', 'p', 's', 'u', 'a'].includes(k)) ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c', 's'].includes(k))
+        ) {
+          e.preventDefault();
+          if (k === 'printscreen' && state.proctorArmed) {
+            $('privacyCurtain').classList.add('visible');
+            triggerLeaveAutoFinish();
+          }
+        }
+      });
+
+      // -------------------- UI EVENT HANDLERS --------------------
+
+      $('startExamBtn').addEventListener('click', async () => {
+        const btn = $('startExamBtn');
+        btn.disabled = true;
+        btn.textContent = 'Starting exam...';
+        try {
+          const { data } = await apiPost('/api/exam/start', {});
+          if (data && data.ok && data.finished && data.result) {
+            handleFinishedResult(data.result, data.remainingToday);
+            return;
+          }
+          if (data && data.ok && data.exam) {
+            state.student = data.student || state.student;
+            state.remainingToday = data.remainingToday;
+            renderActiveExam(data.exam);
+            return;
+          }
+          showError((data && data.error) || 'Could not start exam.', data && data.channelUrl);
+        } catch (_) {
+          btn.disabled = false;
+          btn.textContent = '🚀 Start 45-Minute Exam';
+          showError('Network error starting exam. Please try again.');
+        }
+      });
+
+      $('openSubmitModalBtn').addEventListener('click', () => {
+        if (!state.exam || state.finished || state.submitting) return;
+        const total = state.exam.questions.length;
+        const answered = Object.keys(state.answers).length;
+        const unanswered = total - answered;
+        $('confirmTitle').textContent = 'Submit all answers now?';
+        $('confirmBody').textContent =
+          unanswered > 0
+            ? `You have answered ${answered}/${total} questions (${unanswered} unanswered). Once submitted, you cannot change your answers.`
+            : `All ${total}/${total} questions answered! Ready to submit and see your score and full answer key?`;
+        $('confirmModal').classList.add('open');
+      });
+
+      $('confirmCancelBtn').addEventListener('click', () => {
+        $('confirmModal').classList.remove('open');
+      });
+
+      $('confirmSubmitBtn').addEventListener('click', () => {
+        submitExamNow('manual');
+      });
+
+      function closeMiniApp() {
+        if (tg && typeof tg.close === 'function') tg.close();
+        else window.close();
+      }
+
+      $('viewLastResultBtn').addEventListener('click', () => {
+        if (state.lastResult) {
+          handleFinishedResult(state.lastResult, state.remainingToday);
+        }
+      });
+
+      $('closeAppBtn').addEventListener('click', closeMiniApp);
+      $('errorCloseBtn').addEventListener('click', closeMiniApp);
+
+      // -------------------- INITIAL BOOTSTRAP --------------------
+
+      async function boot() {
+        if (!initData) {
+          showError('Please open this exam using the "Open 45-Min Exam App" button inside @Roi_chem_bot on Telegram.');
+          return;
+        }
+        try {
+          const { data } = await apiPost('/api/exam/status', {});
+          if (!data || !data.ok) {
+            showError((data && data.error) || 'Unable to verify session.', data && data.channelUrl);
+            return;
+          }
+          state.student = data.student;
+          state.dailyLimit = data.dailyLimit;
+          state.remainingToday = data.remainingToday;
+          state.resetTimezone = data.resetTimezone || 'Asia/Tashkent';
+          state.examDurationSeconds = data.examDurationSeconds || 2700;
+          state.lastResult = data.lastResult || null;
+
+          if (data.activeExam) {
+            renderActiveExam(data.activeExam);
+          } else {
+            renderBriefing();
+          }
+        } catch (_) {
+          showError('Unable to reach the exam server. Please try again from @Roi_chem_bot.');
+        }
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

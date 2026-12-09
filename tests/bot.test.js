@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -36,6 +37,7 @@ const {
 } = require('../src/supabaseStore');
 const { createBot, bootstrapBot, parseAdminUsernames } = require('../bot');
 const { computeDetailedStats, buildStatsCsv } = require('../src/analytics');
+const { verifyTelegramInitData } = require('../src/webapp');
 
 // Build a deterministic 15-question synthetic pool so tests work cleanly in public CI
 // without requiring any private question bank file on disk.
@@ -316,6 +318,14 @@ function createMockSupabase(initialTables = {}) {
       if (!rows) return { data: null, error: { message: `Unknown table: ${tableName}` } };
 
       if (state.op === 'insert') {
+        if (Array.isArray(state.payload)) {
+          const inserted = state.payload.map((item) => {
+            const rec = { id: progressSeq++, ...item };
+            rows.push(rec);
+            return rec;
+          });
+          return { data: inserted, error: null };
+        }
         const rec = { id: progressSeq++, ...state.payload };
         rows.push(rec);
         return { data: rec, error: null };
@@ -1214,5 +1224,310 @@ test('phone verification: enforces own real Uzbekistan +998 numbers only and blo
     assert.match(m.replies[0].text, /Starting Chemistry Quiz/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// -------------------- 8. ANSWER DISPLAY, PROTECT_CONTENT & 45-MIN MINI APP EXAM TESTS --------------------
+
+function signMockInitData(userObj, botToken, authDateSec) {
+  const params = new URLSearchParams();
+  params.set('auth_date', String(authDateSec));
+  params.set('query_id', 'AAHdF6IQAAAAAN0XohDhrOrc');
+  params.set('user', JSON.stringify(userObj));
+  const pairs = [];
+  for (const [k, v] of params.entries()) pairs.push([k, v]);
+  pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const dcs = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+  const secret = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = crypto.createHmac('sha256', secret).update(dcs).digest('hex');
+  params.set('hash', hash);
+  return params.toString();
+}
+
+test('chat quiz shows full correct answer even when right, enforces protect_content, and /quiz launches Mini App when webAppUrl is set', async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const nowTime = new Date('2026-05-04T10:00:00Z');
+    const app = createBot({
+      token: 'TEST_TOKEN_WEBAPP_UI',
+      TelegrafClass: MockTelegraf,
+      studentsData: SYNTHETIC_STUDENTS,
+      questionPool: TEST_QUESTION_POOL,
+      usersFile: path.join(tmpDir, 'users.json'),
+      progressDir: path.join(tmpDir, 'progress'),
+      dailyLimit: 10,
+      examDurationMinutes: 45,
+      webAppUrl: 'https://exam-demo.up.railway.app',
+      now: () => nowTime
+    });
+
+    const { bot, storage, sessionManager } = app;
+    const student = { id: 7201, username: 'chem_star', first_name: 'Xadicha' };
+    storage.upsertUser(
+      student,
+      {
+        verified: true,
+        student_id: 'DEMO1001',
+        verified_full_name: 'QODIROVA XADICHA',
+        phone_number: '+998901234567'
+      },
+      nowTime
+    );
+
+    // 1. /quiz sends the 45-min Mini App WebApp button with protect_content
+    let m = makeMockCtx({ from: student, text: '/quiz', chatMemberStatus: 'member' });
+    await bot.dispatchCommand('quiz', m.ctx);
+    assert.match(m.replies[0].text, /45 minutes/);
+    assert.equal(m.replies[0].extra.protect_content, true);
+    const btn = m.replies[0].extra.reply_markup.inline_keyboard[0][0];
+    assert.equal(btn.web_app.url, 'https://exam-demo.up.railway.app');
+
+    // 2. /practice runs 1-by-1 chat mode with protect_content & shows full correct answer even when RIGHT
+    m = makeMockCtx({ from: student, text: '/practice', chatMemberStatus: 'member' });
+    await bot.dispatchCommand('practice', m.ctx);
+    assert.equal(m.replies[0].extra.protect_content, true);
+    assert.equal(m.replies[1].extra.protect_content, true);
+
+    const sess = sessionManager.getSession(7201);
+    const q0 = sess.questions[0];
+    const correctOpt0 = q0.options[q0.correctOffset];
+    const cbCorrect = buildAnswerCallbackData(sess.sessionId, 0, q0.correctOffset);
+    m = makeMockCtx({ from: student, callbackData: cbCorrect });
+    await bot.dispatchAction(cbCorrect, m.ctx);
+    assert.equal(m.replies[0].extra.protect_content, true);
+    assert.match(m.replies[0].text, /✅ Correct!/);
+    assert.ok(
+      m.replies[0].text.includes(correctOpt0.text),
+      'Feedback on a CORRECT answer must still show the full correct answer text'
+    );
+
+    // 3. Wrong answer shows both user choice and full correct answer
+    const q1 = sess.questions[1];
+    const wrongIdx = (q1.correctOffset + 1) % q1.options.length;
+    const cbWrong = buildAnswerCallbackData(sess.sessionId, 1, wrongIdx);
+    m = makeMockCtx({ from: student, callbackData: cbWrong });
+    await bot.dispatchAction(cbWrong, m.ctx);
+    assert.match(m.replies[0].text, /❌ Incorrect/);
+    assert.ok(m.replies[0].text.includes(q1.options[wrongIdx].text));
+    assert.ok(m.replies[0].text.includes(q1.options[q1.correctOffset].text));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Mini App 45-min exam server: HMAC auth, hidden answer key, submit-all, left_app auto-finish, idempotency, and timeout', async () => {
+  const token = '999999:TEST_WEBAPP_SECRET_TOKEN';
+  let currentTime = new Date('2026-05-05T10:00:00Z');
+  const authDateSec = Math.floor(currentTime.getTime() / 1000);
+  const studentTg = { id: 7301, username: 'miniapp_student', first_name: 'Bekhruz' };
+
+  // Verify HMAC helper directly
+  const validInitData = signMockInitData(studentTg, token, authDateSec);
+  const okAuth = verifyTelegramInitData(validInitData, token, { now: () => currentTime });
+  assert.equal(okAuth.ok, true);
+  assert.equal(okAuth.user.id, 7301);
+
+  const tampered = validInitData.replace('miniapp_student', 'evil_hacker');
+  assert.equal(verifyTelegramInitData(tampered, token, { now: () => currentTime }).ok, false);
+
+  const mockSupabase = createMockSupabase({
+    roi_chem_questions: TEST_QUESTION_POOL.map((q) => ({
+      id: q.id,
+      question_text: q.text,
+      options: q.options,
+      correct_offset: q.correctOffset
+    })),
+    ttpu_roster: [
+      {
+        student_id: 'DEMO1002',
+        full_name: 'KARIMOV BEKHRUZ FARHODOVICH',
+        group_code: 'DEMO-26',
+        study_year: 1,
+        faculty: 'Demo Engineering'
+      }
+    ]
+  });
+
+  const sentSummaries = [];
+  const app = await bootstrapBot({
+    token,
+    TelegrafClass: MockTelegraf,
+    supabaseClient: mockSupabase,
+    dailyLimit: 10,
+    examDurationMinutes: 45,
+    webAppUrl: 'https://exam.example.test',
+    telegramClient: {
+      async getChatMember() {
+        return { status: 'member' };
+      }
+    },
+    sendTelegramSummary: async (uid, text) => {
+      sentSummaries.push({ uid, text });
+    },
+    now: () => currentTime
+  });
+
+  // Seed verified student with valid +998 phone
+  await app.storage.upsertUser(
+    studentTg,
+    {
+      verified: true,
+      student_id: 'DEMO1002',
+      verified_full_name: 'KARIMOV BEKHRUZ FARHODOVICH',
+      student_group: 'DEMO-26',
+      phone_number: '+998901234567'
+    },
+    currentTime
+  );
+
+  // Spin up ephemeral local HTTP server
+  await new Promise((resolve) => app.webApp.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.webApp.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Health & HTML delivery with anti-copy / watermark / auto-finish
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal((await healthRes.json()).ok, true);
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /visibilitychange/);
+    assert.match(html, /watermarkLayer/);
+    assert.match(html, /@media print/);
+    assert.match(html, /disableVerticalSwipes/);
+
+    // 2. Forged initData rejected with 401
+    const badStatus = await fetch(`${baseUrl}/api/exam/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initData: tampered })
+    });
+    assert.equal(badStatus.status, 401);
+
+    // 3. Start 45-min exam -> 10 questions, 2700s timer, ZERO correctOffset leaked to client!
+    const startRes = await fetch(`${baseUrl}/api/exam/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initData: validInitData })
+    });
+    assert.equal(startRes.status, 200);
+    const startBody = await startRes.json();
+    assert.equal(startBody.ok, true);
+    assert.equal(startBody.exam.durationSeconds, 2700);
+    assert.equal(startBody.exam.questions.length, 10);
+    assert.equal(JSON.stringify(startBody.exam).includes('correctOffset'), false);
+
+    // Find ground truth from server examManager for Q0 (correct) and Q1 (wrong)
+    const activeServerExam = app.examManager.getActiveExam(7301);
+    const q0Correct = activeServerExam.questions[0].correctOffset;
+    const q1Wrong = (activeServerExam.questions[1].correctOffset + 1) % 5;
+
+    // 4. Draft auto-save
+    const saveRes = await fetch(`${baseUrl}/api/exam/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        initData: validInitData,
+        examId: startBody.exam.examId,
+        answers: { 0: q0Correct, 1: q1Wrong }
+      })
+    });
+    const saveBody = await saveRes.json();
+    assert.equal(saveBody.ok, true);
+    assert.equal(saveBody.savedCount, 2);
+
+    // 5. Auto-finish on leaving app (`reason: 'left_app'`) via text/plain (simulating navigator.sendBeacon)
+    currentTime = new Date('2026-05-05T10:05:30Z');
+    const submitRes = await fetch(`${baseUrl}/api/exam/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({
+        initData: validInitData,
+        examId: startBody.exam.examId,
+        answers: { 0: q0Correct, 1: q1Wrong },
+        reason: 'left_app'
+      })
+    });
+    const submitBody = await submitRes.json();
+    assert.equal(submitBody.ok, true);
+    assert.equal(submitBody.alreadySubmitted, false);
+    assert.equal(submitBody.result.reason, 'left_app');
+    assert.equal(submitBody.result.score, 1);
+    assert.equal(submitBody.result.total, 10);
+    assert.equal(submitBody.result.answeredCount, 2);
+    assert.equal(submitBody.result.unansweredCount, 8);
+    assert.equal(submitBody.result.review.length, 10);
+    // Review exposes full correct answer even for Q0 where student got it right
+    assert.equal(submitBody.result.review[0].isCorrect, true);
+    assert.equal(
+      submitBody.result.review[0].correctText,
+      activeServerExam.questions[0].options[q0Correct].text
+    );
+
+    // Verify Supabase storage persisted all 10 questions & Telegram summary sent once
+    const afterUser = await app.storage.getUser(7301);
+    assert.equal(afterUser.questions_today, 10);
+    assert.equal(afterUser.total_solved, 10);
+    assert.equal(afterUser.total_correct, 1);
+    assert.equal(mockSupabase.tables.roi_bot_progress.length, 10);
+    assert.equal(sentSummaries.length, 1);
+    assert.match(sentSummaries[0].text, /Auto-finished \(left exam app\)/);
+    assert.match(sentSummaries[0].text, /1\. ✅ Correct —/);
+
+    // 6. Duplicate submit (e.g. pagehide right after visibilitychange) is idempotent -> zero double counting
+    const dupRes = await fetch(`${baseUrl}/api/exam/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        initData: validInitData,
+        examId: startBody.exam.examId,
+        answers: { 0: q0Correct, 1: q1Wrong },
+        reason: 'left_app'
+      })
+    });
+    const dupBody = await dupRes.json();
+    assert.equal(dupBody.ok, true);
+    assert.equal(dupBody.alreadySubmitted, true);
+    assert.equal((await app.storage.getUser(7301)).questions_today, 10);
+    assert.equal(mockSupabase.tables.roi_bot_progress.length, 10);
+    assert.equal(sentSummaries.length, 1);
+
+    // 7. Next day (Asia/Tashkent rollover): start a second exam and verify 45-min server-side timeout auto-finishes it
+    currentTime = new Date('2026-05-06T10:00:00Z');
+    const day2InitData = signMockInitData(
+      studentTg,
+      token,
+      Math.floor(currentTime.getTime() / 1000)
+    );
+    const start2 = await (
+      await fetch(`${baseUrl}/api/exam/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initData: day2InitData })
+      })
+    ).json();
+    assert.equal(start2.ok, true);
+
+    // Jump 46 minutes into the future -> server forces 'timeout' on save
+    currentTime = new Date('2026-05-06T10:46:00Z');
+    const lateSave = await (
+      await fetch(`${baseUrl}/api/exam/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          initData: day2InitData,
+          examId: start2.exam.examId,
+          answers: { 0: 0 }
+        })
+      })
+    ).json();
+    assert.equal(lateSave.ok, true);
+    assert.equal(lateSave.finished, true);
+    assert.equal(lateSave.result.reason, 'timeout');
+  } finally {
+    await new Promise((resolve) => app.webApp.server.close(resolve));
   }
 });

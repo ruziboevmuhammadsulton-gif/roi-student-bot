@@ -119,6 +119,7 @@ function createSessionManager({ questionPool, dailyLimit = 10, rng = Math.random
       session.score += 1;
     }
 
+    const selectedOption = question.options[optIndex];
     const correctOption = question.options[question.correctOffset];
     session.currentIndex += 1;
     const finished = session.currentIndex >= session.questions.length;
@@ -130,6 +131,7 @@ function createSessionManager({ questionPool, dailyLimit = 10, rng = Math.random
       ok: true,
       question,
       isCorrect,
+      selectedOption,
       correctOption,
       finished,
       score: session.score,

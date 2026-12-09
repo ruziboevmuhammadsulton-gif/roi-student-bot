@@ -385,6 +385,52 @@ function createSupabaseStorage({
     return true;
   }
 
+  async function recordExamResults(telegramId, items, now = new Date()) {
+    const safeItems = Array.isArray(items) ? items : [];
+    const current = await getUser(telegramId);
+    if (!current) return null;
+
+    const today = getDateInTimezone(now, timeZone);
+    const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
+    const correctDelta = safeItems.reduce((sum, item) => sum + (item.isCorrect ? 1 : 0), 0);
+
+    const { data, error } = await supabase
+      .from(usersTable)
+      .update({
+        last_quiz_date: today,
+        questions_today: questionsToday + safeItems.length,
+        total_solved: (current.total_solved || 0) + safeItems.length,
+        total_correct: (current.total_correct || 0) + correctDelta
+      })
+      .eq('telegram_id', Number(telegramId))
+      .select('*')
+      .single();
+
+    if (error) {
+      throw new Error(`Supabase recordExamResults user update failed: ${error.message}`);
+    }
+
+    if (safeItems.length > 0) {
+      const cleaned = String(telegramId).trim();
+      if (!isValidNumericUserId(cleaned)) {
+        throw new Error('Invalid user ID: must be strictly numeric');
+      }
+      const iso = now.toISOString();
+      const rows = safeItems.map((item) => ({
+        telegram_id: Number(cleaned),
+        question_id: String(item.questionId),
+        is_correct: Boolean(item.isCorrect),
+        answered_at: iso
+      }));
+      const { error: logErr } = await supabase.from(progressTable).insert(rows);
+      if (logErr) {
+        throw new Error(`Supabase recordExamResults progress insert failed: ${logErr.message}`);
+      }
+    }
+
+    return rowToUserRecord(data);
+  }
+
   async function getProgressText(userId) {
     const cleaned = String(userId).trim();
     if (!isValidNumericUserId(cleaned)) {
@@ -448,6 +494,7 @@ function createSupabaseStorage({
     unlinkStudentId,
     syncDailyQuota,
     recordAnswer,
+    recordExamResults,
     logProgress,
     getProgressText,
     getStats
