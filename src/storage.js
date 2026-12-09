@@ -7,19 +7,28 @@ const { normalizeStudentId } = require('./verifier');
 const DEFAULT_USERS_FILE = path.join(__dirname, '..', 'users.json');
 const DEFAULT_PROGRESS_DIR = path.join(__dirname, '..', 'progress');
 const DEFAULT_TIMEZONE = 'Asia/Tashkent';
+const DEFAULT_RESET_HOUR = 13; // Daily reset at 13:00 Asia/Tashkent
+
+function formatResetHour(resetHour = DEFAULT_RESET_HOUR) {
+  const safe = Math.max(0, Math.min(23, Number.parseInt(resetHour, 10) || 0));
+  return `${String(safe).padStart(2, '0')}:00`;
+}
 
 /**
- * Format a Date as YYYY-MM-DD in the given IANA timezone (default: Asia/Tashkent).
- * Uses formatToParts for locale-independent consistency across Node/ICU builds.
+ * Format a Date as YYYY-MM-DD exam-day key in the given IANA timezone (default: Asia/Tashkent).
+ * When `resetHour` > 0 (e.g. 13 for 13:00), shifts the instant back by `resetHour` hours so
+ * the day key rolls over cleanly at `resetHour:00` local time.
  */
-function getDateInTimezone(date = new Date(), timeZone = DEFAULT_TIMEZONE) {
+function getDateInTimezone(date = new Date(), timeZone = DEFAULT_TIMEZONE, resetHour = 0) {
+  const safeHour = Math.max(0, Math.min(23, Number.parseInt(resetHour, 10) || 0));
+  const shifted = safeHour > 0 ? new Date(date.getTime() - safeHour * 60 * 60 * 1000) : date;
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
   });
-  const parts = formatter.formatToParts(date);
+  const parts = formatter.formatToParts(shifted);
   const year = parts.find((p) => p.type === 'year').value;
   const month = parts.find((p) => p.type === 'month').value;
   const day = parts.find((p) => p.type === 'day').value;
@@ -65,6 +74,8 @@ function createStorage(options = {}) {
   const usersFile = options.usersFile || DEFAULT_USERS_FILE;
   const progressDir = options.progressDir || DEFAULT_PROGRESS_DIR;
   const timeZone = options.timeZone || DEFAULT_TIMEZONE;
+  const resetHour =
+    options.resetHour !== undefined ? Number.parseInt(options.resetHour, 10) || 0 : DEFAULT_RESET_HOUR;
 
   function ensureProgressDir() {
     if (!fs.existsSync(progressDir)) {
@@ -94,7 +105,7 @@ function createStorage(options = {}) {
 
   function upsertUser(tgUser, extraFields = {}, now = new Date()) {
     const users = getUsers();
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, resetHour);
     const existingIndex = users.findIndex((u) => u.id === tgUser.id);
 
     const defaults = {
@@ -186,7 +197,7 @@ function createStorage(options = {}) {
     const idx = users.findIndex((u) => u.id === telegramId);
     if (idx < 0) return null;
 
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, resetHour);
     if (users[idx].last_quiz_date !== today) {
       users[idx] = {
         ...users[idx],
@@ -203,7 +214,7 @@ function createStorage(options = {}) {
     const idx = users.findIndex((u) => u.id === telegramId);
     if (idx < 0) return null;
 
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, resetHour);
     const current = users[idx];
     const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
 
@@ -234,21 +245,29 @@ function createStorage(options = {}) {
     return filePath;
   }
 
-  function recordExamResults(telegramId, items, now = new Date()) {
+  function recordExamResults(telegramId, items, now = new Date(), opts = {}) {
     const safeItems = Array.isArray(items) ? items : [];
     const users = getUsers();
     const idx = users.findIndex((u) => u.id === telegramId);
     if (idx < 0) return null;
 
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, resetHour);
+    const examDayKey = opts.quotaDayKey || today;
     const current = users[idx];
-    const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
     const correctDelta = safeItems.reduce((sum, item) => sum + (item.isCorrect ? 1 : 0), 0);
+
+    // If the student started an exam before 13:00 and submitted right after 13:00,
+    // record their score without consuming the newly reset day's quota.
+    const countsForCurrentDay = examDayKey === today;
+    const existingTodayCount = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
+    const nextQuestionsToday = countsForCurrentDay
+      ? existingTodayCount + safeItems.length
+      : existingTodayCount;
 
     users[idx] = {
       ...current,
       last_quiz_date: today,
-      questions_today: questionsToday + safeItems.length,
+      questions_today: nextQuestionsToday,
       total_solved: (current.total_solved || 0) + safeItems.length,
       total_correct: (current.total_correct || 0) + correctDelta
     };
@@ -278,7 +297,7 @@ function createStorage(options = {}) {
 
   function getStats(now = new Date()) {
     const users = getUsers();
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, resetHour);
     const verifiedUsers = users.filter((u) => u.verified === true).length;
     const activeToday = users.filter(
       (u) => u.last_quiz_date === today && (u.questions_today || 0) > 0
@@ -296,6 +315,7 @@ function createStorage(options = {}) {
     usersFile,
     progressDir,
     timeZone,
+    resetHour,
     getUsers,
     saveUsers,
     getUser,
@@ -316,6 +336,8 @@ module.exports = {
   DEFAULT_USERS_FILE,
   DEFAULT_PROGRESS_DIR,
   DEFAULT_TIMEZONE,
+  DEFAULT_RESET_HOUR,
+  formatResetHour,
   getDateInTimezone,
   isValidNumericUserId,
   atomicWriteFileSync,

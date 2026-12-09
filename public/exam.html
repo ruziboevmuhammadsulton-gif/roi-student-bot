@@ -42,36 +42,6 @@
       body { display: none !important; }
     }
 
-    /* Dynamic diagonal personal watermark across entire viewport */
-    #watermarkLayer {
-      position: fixed;
-      inset: -40%;
-      z-index: 900;
-      pointer-events: none;
-      display: none;
-      transform: rotate(-24deg);
-      opacity: 0.11;
-      overflow: hidden;
-      flex-wrap: wrap;
-      align-content: space-around;
-      justify-content: space-around;
-      gap: 44px 36px;
-      padding: 40px;
-    }
-
-    #watermarkLayer.active {
-      display: flex;
-    }
-
-    .wm-item {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 1.5px;
-      color: #7dd3fc;
-      white-space: nowrap;
-      text-transform: uppercase;
-    }
-
     /* Instant anti-screenshot / anti-switch privacy curtain */
     #privacyCurtain {
       position: fixed;
@@ -557,8 +527,6 @@
   </style>
 </head>
 <body>
-  <div id="watermarkLayer" aria-hidden="true"></div>
-
   <div id="privacyCurtain" role="alert">
     <div class="curtain-card">
       <h2>🔒 Exam Protected &amp; Auto-Finished</h2>
@@ -624,10 +592,10 @@
         </div>
 
         <ul class="rules-list">
-          <li><span>📋</span><span><strong>Submit all at once:</strong> You can see all questions, switch freely between them, and submit everything together.</span></li>
+          <li><span>📋</span><span><strong>Submit all at once:</strong> Everyone receives the same daily Chemistry set (resets daily at <strong id="briefResetRule">13:00 Asia/Tashkent</strong>). Switch freely between questions and submit together.</span></li>
           <li><span>⏱</span><span><strong>45-minute strict timer:</strong> When the timer reaches 00:00, your answers are submitted automatically.</span></li>
           <li class="strict"><span>🚨</span><span><strong>Do NOT leave the app:</strong> Switching apps, minimizing Telegram, or closing this window after starting will <strong>automatically finish and submit your exam immediately</strong>.</span></li>
-          <li><span>🔒</span><span><strong>Anti-copy &amp; watermark active:</strong> Your Student ID &amp; Name watermark is displayed across the exam. Full correct answers appear right after submission.</span></li>
+          <li><span>✅</span><span><strong>Full answer review:</strong> Immediately after submitting, you will see your score and the full correct answer for every question.</span></li>
         </ul>
 
         <button type="button" class="btn btn-primary" id="startExamBtn">🚀 Start 45-Minute Exam</button>
@@ -723,6 +691,7 @@
         dailyLimit: 10,
         remainingToday: 0,
         resetTimezone: 'Asia/Tashkent',
+        resetTimeLabel: '13:00',
         examDurationSeconds: 2700,
         exam: null,
         lastResult: null,
@@ -750,23 +719,6 @@
         return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
       }
 
-      function renderWatermark(student) {
-        const layer = $('watermarkLayer');
-        if (!student) {
-          layer.classList.remove('active');
-          return;
-        }
-        const stamp = `${student.studentId || 'TTPU'} • ${student.fullName || 'STUDENT'} • #${student.telegramId}`;
-        layer.innerHTML = '';
-        for (let i = 0; i < 42; i += 1) {
-          const span = document.createElement('span');
-          span.className = 'wm-item';
-          span.textContent = stamp;
-          layer.appendChild(span);
-        }
-        layer.classList.add('active');
-      }
-
       function showError(msg, channelUrl) {
         $('errorText').textContent = msg;
         const chBtn = $('channelBtn');
@@ -792,11 +744,11 @@
 
       function renderBriefing() {
         const s = state.student;
-        renderWatermark(s);
         $('briefName').textContent = s.fullName || 'Student';
         $('briefId').textContent = s.studentId || 'Verified';
         $('briefCount').textContent = `${state.remainingToday} / ${state.dailyLimit}`;
         $('briefDuration').textContent = formatClock(state.examDurationSeconds);
+        $('briefResetRule').textContent = `${state.resetTimeLabel} ${state.resetTimezone}`;
 
         const startBtn = $('startExamBtn');
         const note = $('limitExhaustedNote');
@@ -808,7 +760,7 @@
         }
         if (!s.isAllowed && state.remainingToday <= 0) {
           startBtn.disabled = true;
-          note.textContent = `Daily limit reached (${state.dailyLimit}/${state.dailyLimit}). Resets at 00:00 ${state.resetTimezone}.`;
+          note.textContent = `Daily limit reached (${state.dailyLimit}/${state.dailyLimit}). New daily questions open at ${state.resetTimeLabel} ${state.resetTimezone}.`;
           note.classList.remove('hidden');
         } else {
           startBtn.disabled = false;
@@ -833,7 +785,6 @@
         state.exam = exam;
         state.answers = { ...(exam.draftAnswers || {}) };
         state.finished = false;
-        renderWatermark(state.student);
 
         const navPills = $('navPills');
         navPills.innerHTML = '';
@@ -965,7 +916,6 @@
         $('privacyCurtain').classList.remove('visible');
 
         if (remainingToday !== undefined) state.remainingToday = remainingToday;
-        renderWatermark(state.student);
 
         const reasonBadge = $('reviewReasonBadge');
         reasonBadge.textContent = result.reasonLabel || 'Submitted';
@@ -1250,6 +1200,7 @@
           state.dailyLimit = data.dailyLimit;
           state.remainingToday = data.remainingToday;
           state.resetTimezone = data.resetTimezone || 'Asia/Tashkent';
+          state.resetTimeLabel = data.resetTimeLabel || '13:00';
           state.examDurationSeconds = data.examDurationSeconds || 2700;
           state.lastResult = data.lastResult || null;
 

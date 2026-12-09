@@ -2,7 +2,12 @@
 
 const { createClient } = require('@supabase/supabase-js');
 const { normalizeStudentId, normalizeNameTokens } = require('./verifier');
-const { DEFAULT_TIMEZONE, getDateInTimezone, isValidNumericUserId } = require('./storage');
+const {
+  DEFAULT_TIMEZONE,
+  DEFAULT_RESET_HOUR,
+  getDateInTimezone,
+  isValidNumericUserId
+} = require('./storage');
 
 const PAGE_SIZE = 1000;
 
@@ -173,12 +178,14 @@ function userRecordToRow(record) {
 function createSupabaseStorage({
   supabase,
   timeZone = DEFAULT_TIMEZONE,
+  resetHour = DEFAULT_RESET_HOUR,
   usersTable = 'roi_bot_users',
   progressTable = 'roi_bot_progress'
 }) {
   if (!supabase) {
     throw new Error('createSupabaseStorage requires a Supabase client.');
   }
+  const safeResetHour = Math.max(0, Math.min(23, Number.parseInt(resetHour, 10) || 0));
 
   async function getUsers() {
     const out = [];
@@ -217,7 +224,7 @@ function createSupabaseStorage({
   }
 
   async function upsertUser(tgUser, extraFields = {}, now = new Date()) {
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, safeResetHour);
     const existing = await getUser(tgUser.id);
 
     const defaults = {
@@ -321,7 +328,7 @@ function createSupabaseStorage({
     const user = await getUser(telegramId);
     if (!user) return null;
 
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, safeResetHour);
     if (user.last_quiz_date !== today) {
       const { data, error } = await supabase
         .from(usersTable)
@@ -345,7 +352,7 @@ function createSupabaseStorage({
     const current = await getUser(telegramId);
     if (!current) return null;
 
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, safeResetHour);
     const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
 
     const { data, error } = await supabase
@@ -385,20 +392,26 @@ function createSupabaseStorage({
     return true;
   }
 
-  async function recordExamResults(telegramId, items, now = new Date()) {
+  async function recordExamResults(telegramId, items, now = new Date(), opts = {}) {
     const safeItems = Array.isArray(items) ? items : [];
     const current = await getUser(telegramId);
     if (!current) return null;
 
-    const today = getDateInTimezone(now, timeZone);
-    const questionsToday = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
+    const today = getDateInTimezone(now, timeZone, safeResetHour);
+    const examDayKey = opts.quotaDayKey || today;
     const correctDelta = safeItems.reduce((sum, item) => sum + (item.isCorrect ? 1 : 0), 0);
+
+    const countsForCurrentDay = examDayKey === today;
+    const existingTodayCount = current.last_quiz_date === today ? (current.questions_today || 0) : 0;
+    const nextQuestionsToday = countsForCurrentDay
+      ? existingTodayCount + safeItems.length
+      : existingTodayCount;
 
     const { data, error } = await supabase
       .from(usersTable)
       .update({
         last_quiz_date: today,
-        questions_today: questionsToday + safeItems.length,
+        questions_today: nextQuestionsToday,
         total_solved: (current.total_solved || 0) + safeItems.length,
         total_correct: (current.total_correct || 0) + correctDelta
       })
@@ -470,7 +483,7 @@ function createSupabaseStorage({
 
   async function getStats(now = new Date()) {
     const users = await getUsers();
-    const today = getDateInTimezone(now, timeZone);
+    const today = getDateInTimezone(now, timeZone, safeResetHour);
     const verifiedUsers = users.filter((u) => u.verified === true).length;
     const activeToday = users.filter(
       (u) => u.last_quiz_date === today && (u.questions_today || 0) > 0
@@ -487,6 +500,7 @@ function createSupabaseStorage({
   return {
     backend: 'supabase',
     timeZone,
+    resetHour: safeResetHour,
     getUsers,
     getUser,
     upsertUser,

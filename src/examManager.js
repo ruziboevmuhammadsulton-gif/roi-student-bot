@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { shuffleFisherYates } = require('./quiz');
+const { DEFAULT_RESET_HOUR, formatResetHour } = require('./storage');
 
 const DEFAULT_EXAM_DURATION_SECONDS = 45 * 60; // 45 minutes
 
@@ -33,6 +34,7 @@ function serializeExamForClient(exam, nowDate = new Date()) {
 
   return {
     examId: exam.examId,
+    examDayKey: exam.examDayKey || null,
     status: exam.status,
     startedAt: new Date(exam.startedAtMs).toISOString(),
     expiresAt: new Date(exam.expiresAtMs).toISOString(),
@@ -60,7 +62,11 @@ function formatFinishReasonLabel(reason) {
   return 'Submitted';
 }
 
-function formatTelegramExamSummary(result, updatedUser, { dailyLimit = 10, resetTimezone = 'Asia/Tashkent' } = {}) {
+function formatTelegramExamSummary(
+  result,
+  updatedUser,
+  { dailyLimit = 10, resetTimezone = 'Asia/Tashkent', resetHour = DEFAULT_RESET_HOUR } = {}
+) {
   const remaining =
     updatedUser && updatedUser.is_allowed
       ? 'Unlimited (Admin)'
@@ -73,13 +79,14 @@ function formatTelegramExamSummary(result, updatedUser, { dailyLimit = 10, reset
   const mins = Math.floor(result.elapsedSeconds / 60);
   const secs = result.elapsedSeconds % 60;
   const durationLabel = `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const resetLabel = formatResetHour(resetHour);
 
   const lines = [
     `📝 Chemistry Exam Finished!`,
     `Status: ${formatFinishReasonLabel(result.reason)}`,
     `Score: ${result.score}/${result.total} (${result.percentage}%) — ${praise}`,
     `Answered: ${result.answeredCount}/${result.total} | Time: ${durationLabel}`,
-    `Remaining today: ${remaining} (resets 00:00 ${resetTimezone})`,
+    `Next daily questions at: ${resetLabel} (${resetTimezone}) | Remaining today: ${remaining}`,
     '',
     '📋 Answer Key Review:'
   ];
@@ -114,6 +121,7 @@ function formatTelegramExamSummary(result, updatedUser, { dailyLimit = 10, reset
  */
 function createExamManager({
   questionPool,
+  dailyDeck = null,
   dailyLimit = 10,
   durationSeconds = DEFAULT_EXAM_DURATION_SECONDS,
   rng = Math.random,
@@ -148,12 +156,30 @@ function createExamManager({
     const safeCount = Math.max(0, Math.min(count, dailyLimit, questionPool.length));
     if (safeCount === 0) return { exam: null, resumed: false };
 
-    const selectedQuestions = shuffleFisherYates(questionPool, rng).slice(0, safeCount);
+    let selectedQuestions;
+    let examDayKey = null;
+    let cycleNumber = null;
+
+    if (dailyDeck && typeof dailyDeck.getDailyQuestions === 'function') {
+      const daily = dailyDeck.getDailyQuestions(nowDate, safeCount);
+      selectedQuestions = daily.questions;
+      examDayKey = daily.examDayKey;
+      cycleNumber = daily.cycleNumber;
+    } else {
+      selectedQuestions = shuffleFisherYates(questionPool, rng).slice(0, safeCount);
+    }
+
+    if (!selectedQuestions || selectedQuestions.length === 0) {
+      return { exam: null, resumed: false };
+    }
+
     const startedAtMs = nowDate.getTime();
     const expiresAtMs = startedAtMs + durationSeconds * 1000;
 
     const exam = {
       examId: generateExamId(),
+      examDayKey,
+      cycleNumber,
       userId: uid,
       status: 'active',
       startedAtMs,
@@ -272,6 +298,8 @@ function createExamManager({
 
     const result = {
       examId: exam.examId,
+      examDayKey: exam.examDayKey,
+      cycleNumber: exam.cycleNumber,
       reason,
       reasonLabel: formatFinishReasonLabel(reason),
       startedAt: new Date(exam.startedAtMs).toISOString(),

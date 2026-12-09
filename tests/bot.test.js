@@ -38,6 +38,7 @@ const {
 const { createBot, bootstrapBot, parseAdminUsernames } = require('../bot');
 const { computeDetailedStats, buildStatsCsv } = require('../src/analytics');
 const { verifyTelegramInitData } = require('../src/webapp');
+const { createDailyQuestionDeck } = require('../src/dailyDeck');
 
 // Build a deterministic 15-question synthetic pool so tests work cleanly in public CI
 // without requiring any private question bank file on disk.
@@ -583,36 +584,38 @@ test('verifier: optional local dataset smoke check (runs when private data/stude
 
 // -------------------- 2. LOCAL STORAGE TESTS --------------------
 
-test('storage: atomic persistence, Asia/Tashkent daily reset, 1-ID lock, and path traversal guard', () => {
+test('storage: atomic persistence, 13:00 Asia/Tashkent daily reset, 1-ID lock, and path traversal guard', () => {
   const tmpDir = makeTempDir();
   try {
     const usersFile = path.join(tmpDir, 'users.json');
     const progressDir = path.join(tmpDir, 'progress');
-    const storage = createStorage({ usersFile, progressDir, timeZone: 'Asia/Tashkent' });
+    const storage = createStorage({ usersFile, progressDir, timeZone: 'Asia/Tashkent', resetHour: 13 });
 
-    const beforeMidnight = new Date('2026-05-01T18:59:59Z');
-    const afterMidnight = new Date('2026-05-01T19:00:00Z');
-    assert.equal(getDateInTimezone(beforeMidnight, 'Asia/Tashkent'), '2026-05-01');
-    assert.equal(getDateInTimezone(afterMidnight, 'Asia/Tashkent'), '2026-05-02');
+    // 12:59:59 Tashkent (07:59:59Z) -> still previous exam day (2026-05-01)
+    // 13:00:00 Tashkent (08:00:00Z) -> new exam day (2026-05-02)
+    const beforeReset = new Date('2026-05-02T07:59:59Z');
+    const afterReset = new Date('2026-05-02T08:00:00Z');
+    assert.equal(getDateInTimezone(beforeReset, 'Asia/Tashkent', 13), '2026-05-01');
+    assert.equal(getDateInTimezone(afterReset, 'Asia/Tashkent', 13), '2026-05-02');
 
     storage.upsertUser(
       { id: 1001, username: 'alice', first_name: 'Alice', last_name: null },
       { verified: true, student_id: 'DEMO1002', verified_full_name: 'KARIMOV BEKHRUZ' },
-      beforeMidnight
+      beforeReset
     );
 
     const filesInTmp = fs.readdirSync(tmpDir);
     assert.equal(filesInTmp.some((f) => f.endsWith('.tmp')), false);
     assert.equal(fs.existsSync(usersFile), true);
 
-    storage.recordAnswer(1001, true, beforeMidnight);
-    storage.recordAnswer(1001, false, beforeMidnight);
+    storage.recordAnswer(1001, true, beforeReset);
+    storage.recordAnswer(1001, false, beforeReset);
     let u = storage.getUser(1001);
     assert.equal(u.questions_today, 2);
     assert.equal(u.total_solved, 2);
     assert.equal(u.total_correct, 1);
 
-    u = storage.syncDailyQuota(1001, afterMidnight);
+    u = storage.syncDailyQuota(1001, afterReset);
     assert.equal(u.questions_today, 0);
     assert.equal(u.last_quiz_date, '2026-05-02');
 
@@ -625,7 +628,7 @@ test('storage: atomic persistence, Asia/Tashkent daily reset, 1-ID lock, and pat
     assert.equal(isValidNumericUserId('../users'), false);
     assert.throws(() => storage.getProgressFilePath('../users'), /Invalid user ID/);
 
-    storage.logProgress(1001, 'test_q_01', true, beforeMidnight);
+    storage.logProgress(1001, 'test_q_01', true, beforeReset);
     const logContent = storage.getProgressText(1001);
     assert.match(logContent, /Question ID: test_q_01/);
   } finally {
@@ -728,12 +731,13 @@ test('supabaseStore: paginated loading (>1000 students), locked questions, async
   );
 
   // 3. Full bootstrapBot with mocked Supabase client
-  let currentTime = new Date('2026-05-01T10:00:00Z');
+  let currentTime = new Date('2026-05-01T10:00:00Z'); // 15:00 Tashkent -> exam day 2026-05-01
   const app = await bootstrapBot({
     token: 'TEST_TOKEN_SUPABASE',
     TelegrafClass: MockTelegraf,
     supabaseClient: mockSupabase,
     authorizedUser: 'admin_user',
+    webAppUrl: 'https://exam.example.test',
     now: () => currentTime
   });
 
@@ -757,13 +761,16 @@ test('supabaseStore: paginated loading (>1000 students), locked questions, async
   assert.equal(savedUser.verified, true);
   assert.equal(savedUser.student_id, 'SB00001');
 
-  // Start quiz & answer 1 question -> stored in Supabase roi_bot_users & roi_bot_progress
+  // /quiz launches the Exam App & recordExamResults stores user totals + progress in Supabase
   m = makeMockCtx({ from: tgUser, text: '/quiz', chatMemberStatus: 'member' });
   await app.bot.dispatchCommand('quiz', m.ctx);
-  const sess = app.sessionManager.getSession(7771);
-  const cbData = buildAnswerCallbackData(sess.sessionId, 0, sess.questions[0].correctOffset);
-  m = makeMockCtx({ from: tgUser, callbackData: cbData });
-  await app.bot.dispatchAction(cbData, m.ctx);
+  assert.equal(m.replies[0].extra.reply_markup.inline_keyboard[0][0].web_app.url, 'https://exam.example.test');
+
+  await app.storage.recordExamResults(
+    7771,
+    [{ questionId: 'test_q_01', isCorrect: true }],
+    currentTime
+  );
   assert.equal((await app.storage.getUser(7771)).questions_today, 1);
 
   // Admin /get_progress & /users export directly from Supabase
@@ -777,9 +784,15 @@ test('supabaseStore: paginated loading (>1000 students), locked questions, async
   assert.equal(m.documents.length, 1);
   assert.match(m.documents[0].source.toString('utf8'), /SB00001/);
 
-  // Asia/Tashkent midnight rollover resets daily quota in Supabase
-  currentTime = new Date('2026-05-01T19:05:00Z');
-  const rolled = await app.storage.syncDailyQuota(7771, currentTime);
+  // Before 13:00 Tashkent on May 2 (07:55Z = 12:55 Tashkent) -> still same exam day 2026-05-01
+  currentTime = new Date('2026-05-02T07:55:00Z');
+  let rolled = await app.storage.syncDailyQuota(7771, currentTime);
+  assert.equal(rolled.questions_today, 1);
+  assert.equal(rolled.last_quiz_date, '2026-05-01');
+
+  // At 13:05 Tashkent on May 2 (08:05Z) -> daily quota resets for exam day 2026-05-02
+  currentTime = new Date('2026-05-02T08:05:00Z');
+  rolled = await app.storage.syncDailyQuota(7771, currentTime);
   assert.equal(rolled.questions_today, 0);
   assert.equal(rolled.last_quiz_date, '2026-05-02');
 });
@@ -801,12 +814,14 @@ test('bot.js: full verification, 1-ID lock, channel check, 10/day cap, Tashkent 
       progressDir: path.join(tmpDir, 'progress'),
       dailyLimit: 10,
       resetTimezone: 'Asia/Tashkent',
+      resetHour: 13,
+      webAppUrl: 'https://exam.example.test',
       authorizedUser: 'creador_de_ley',
       now: () => currentTime,
       idGenerator: () => `run${++sidSeq}`
     });
 
-    const { bot, storage, sessionManager } = app;
+    const { bot, storage, examManager } = app;
     assert.equal(bot.launched, false);
 
     const studentA = { id: 5001, username: 'student_a', first_name: 'Bekhruz' };
@@ -878,26 +893,25 @@ test('bot.js: full verification, 1-ID lock, channel check, 10/day cap, Tashkent 
     await bot.dispatchCommand('quiz', mock.ctx);
     assert.match(mock.replies[0].text, /must join our channel/i);
 
-    // Full 10-question quiz & daily cap
+    // App-only /quiz button & 10/day cap via Mini App exam submission
     mock = makeMockCtx({ from: studentA, text: '/quiz', chatMemberStatus: 'member' });
     await bot.dispatchCommand('quiz', mock.ctx);
-    const session = sessionManager.getSession(5001);
-    assert.equal(session.questions.length, 10);
+    assert.equal(mock.replies[0].extra.protect_content, true);
+    assert.equal(
+      mock.replies[0].extra.reply_markup.inline_keyboard[0][0].web_app.url,
+      'https://exam.example.test'
+    );
 
-    for (let i = 0; i < 10; i += 1) {
-      const btnData = buildAnswerCallbackData(
-        session.sessionId,
-        i,
-        session.questions[i].correctOffset
-      );
-      mock = makeMockCtx({ from: studentA, callbackData: btnData });
-      await bot.dispatchAction(btnData, mock.ctx);
-    }
+    const { exam } = examManager.startExam(5001, 10, currentTime);
+    const allRight = Object.fromEntries(exam.questions.map((q, idx) => [idx, q.correctOffset]));
+    const fin = examManager.finalizeExam(5001, exam.examId, allRight, 'manual', currentTime);
+    storage.recordExamResults(5001, fin.progressItems, currentTime, { quotaDayKey: fin.result.examDayKey });
     assert.equal(storage.getUser(5001).questions_today, 10);
 
     mock = makeMockCtx({ from: studentA, text: '/quiz', chatMemberStatus: 'member' });
     await bot.dispatchCommand('quiz', mock.ctx);
     assert.match(mock.replies[0].text, /Daily limit reached \(10\/10\)/);
+    assert.match(mock.replies[0].text, /13:00/);
 
     // Admin unlink frees DEMO1002
     mock = makeMockCtx({ from: adminUser, text: '/unlink demo1002' });
@@ -1159,6 +1173,7 @@ test('phone verification: enforces own real Uzbekistan +998 numbers only and blo
       progressDir: path.join(tmpDir, 'progress'),
       dailyLimit: 10,
       resetTimezone: 'Asia/Tashkent',
+      webAppUrl: 'https://exam.example.test',
       authorizedUser: 'RM_money_minded',
       now: () => nowTime
     });
@@ -1221,7 +1236,7 @@ test('phone verification: enforces own real Uzbekistan +998 numbers only and blo
 
     m = makeMockCtx({ from: legacyForeign, text: '/quiz', chatMemberStatus: 'member' });
     await bot.dispatchCommand('quiz', m.ctx);
-    assert.match(m.replies[0].text, /Starting Chemistry Quiz/);
+    assert.match(m.replies[0].text, /Chemistry Exam Ready/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1244,7 +1259,7 @@ function signMockInitData(userObj, botToken, authDateSec) {
   return params.toString();
 }
 
-test('chat quiz shows full correct answer even when right, enforces protect_content, and /quiz launches Mini App when webAppUrl is set', async () => {
+test('app-only mode: /quiz opens 45-min Mini App, /practice redirects to /quiz, and old chat buttons redirect to app', async () => {
   const tmpDir = makeTempDir();
   try {
     const nowTime = new Date('2026-05-04T10:00:00Z');
@@ -1257,11 +1272,12 @@ test('chat quiz shows full correct answer even when right, enforces protect_cont
       progressDir: path.join(tmpDir, 'progress'),
       dailyLimit: 10,
       examDurationMinutes: 45,
+      resetHour: 13,
       webAppUrl: 'https://exam-demo.up.railway.app',
       now: () => nowTime
     });
 
-    const { bot, storage, sessionManager } = app;
+    const { bot, storage } = app;
     const student = { id: 7201, username: 'chem_star', first_name: 'Xadicha' };
     storage.upsertUser(
       student,
@@ -1274,44 +1290,110 @@ test('chat quiz shows full correct answer even when right, enforces protect_cont
       nowTime
     );
 
-    // 1. /quiz sends the 45-min Mini App WebApp button with protect_content
+    // 1. /quiz sends the 45-min Mini App WebApp button with protect_content & 13:00 reset notice
     let m = makeMockCtx({ from: student, text: '/quiz', chatMemberStatus: 'member' });
     await bot.dispatchCommand('quiz', m.ctx);
     assert.match(m.replies[0].text, /45 minutes/);
+    assert.match(m.replies[0].text, /13:00 Asia\/Tashkent/);
     assert.equal(m.replies[0].extra.protect_content, true);
     const btn = m.replies[0].extra.reply_markup.inline_keyboard[0][0];
     assert.equal(btn.web_app.url, 'https://exam-demo.up.railway.app');
 
-    // 2. /practice runs 1-by-1 chat mode with protect_content & shows full correct answer even when RIGHT
+    // 2. /practice redirects to /quiz (app-only mode)
     m = makeMockCtx({ from: student, text: '/practice', chatMemberStatus: 'member' });
     await bot.dispatchCommand('practice', m.ctx);
-    assert.equal(m.replies[0].extra.protect_content, true);
-    assert.equal(m.replies[1].extra.protect_content, true);
+    assert.match(m.replies[0].text, /Send \/quiz to open/i);
 
-    const sess = sessionManager.getSession(7201);
-    const q0 = sess.questions[0];
-    const correctOpt0 = q0.options[q0.correctOffset];
-    const cbCorrect = buildAnswerCallbackData(sess.sessionId, 0, q0.correctOffset);
-    m = makeMockCtx({ from: student, callbackData: cbCorrect });
-    await bot.dispatchAction(cbCorrect, m.ctx);
-    assert.equal(m.replies[0].extra.protect_content, true);
-    assert.match(m.replies[0].text, /✅ Correct!/);
-    assert.ok(
-      m.replies[0].text.includes(correctOpt0.text),
-      'Feedback on a CORRECT answer must still show the full correct answer text'
-    );
-
-    // 3. Wrong answer shows both user choice and full correct answer
-    const q1 = sess.questions[1];
-    const wrongIdx = (q1.correctOffset + 1) % q1.options.length;
-    const cbWrong = buildAnswerCallbackData(sess.sessionId, 1, wrongIdx);
-    m = makeMockCtx({ from: student, callbackData: cbWrong });
-    await bot.dispatchAction(cbWrong, m.ctx);
-    assert.match(m.replies[0].text, /❌ Incorrect/);
-    assert.ok(m.replies[0].text.includes(q1.options[wrongIdx].text));
-    assert.ok(m.replies[0].text.includes(q1.options[q1.correctOffset].text));
+    // 3. Tapping any old chat answer button redirects to the Exam App
+    m = makeMockCtx({ from: student, callbackData: 'ans_old1_0_0' });
+    await bot.dispatchAction('ans_old1_0_0', m.ctx);
+    assert.equal(m.cbAnswers.length, 1);
+    assert.match(m.cbAnswers[0].text, /Exam App/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('shared daily question deck: 13:00 Tashkent reset, identical set for all students, full-pool cycle & reuse', () => {
+  // Build a realistic 134-question pool (matching production Supabase bank size)
+  const pool134 = Array.from({ length: 134 }, (_, idx) => ({
+    id: `chem_q_${String(idx + 1).padStart(3, '0')}`,
+    text: `Question ${idx + 1}`,
+    options: [
+      { label: 'a', text: 'A' },
+      { label: 'b', text: 'B' },
+      { label: 'c', text: 'C' },
+      { label: 'd', text: 'D' }
+    ],
+    correctOffset: idx % 4
+  }));
+
+  const deckA = createDailyQuestionDeck({
+    questionPool: pool134,
+    dailyLimit: 10,
+    timeZone: 'Asia/Tashkent',
+    resetHour: 13,
+    seed: 'test-fixed-seed-2026'
+  });
+  // Independent instance simulating Railway restart
+  const deckB = createDailyQuestionDeck({
+    questionPool: pool134,
+    dailyLimit: 10,
+    timeZone: 'Asia/Tashkent',
+    resetHour: 13,
+    seed: 'test-fixed-seed-2026'
+  });
+
+  // 1. Same exam day (14:00 Tashkent May 10 vs 12:59 Tashkent May 11) -> EXACT same 10 questions
+  const tMay10Afternoon = new Date('2026-05-10T09:00:00Z'); // 14:00 Tashkent May 10
+  const tMay11Before13 = new Date('2026-05-11T07:59:59Z'); // 12:59:59 Tashkent May 11
+  const tMay11At13 = new Date('2026-05-11T08:00:00Z'); // 13:00:00 Tashkent May 11
+
+  const set1 = deckA.getDailyQuestions(tMay10Afternoon);
+  const set1Restart = deckB.getDailyQuestions(tMay11Before13);
+  const set2 = deckA.getDailyQuestions(tMay11At13);
+
+  assert.equal(set1.examDayKey, '2026-05-10');
+  assert.equal(set1Restart.examDayKey, '2026-05-10');
+  assert.deepEqual(
+    set1.questions.map((q) => q.id),
+    set1Restart.questions.map((q) => q.id),
+    'All students on the same exam day (even across server restarts) must receive identical questions'
+  );
+  assert.equal(set2.examDayKey, '2026-05-11');
+  assert.notDeepEqual(
+    set1.questions.map((q) => q.id),
+    set2.questions.map((q) => q.id),
+    'Questions must rotate at 13:00 Asia/Tashkent'
+  );
+
+  // 2. Full-pool cycling across 28 days (280 slots across 134 questions -> >2 complete cycles)
+  const countsCycle1 = new Map();
+  const countsTotal = new Map();
+
+  for (let d = 0; d < 28; d += 1) {
+    const dt = new Date(Date.UTC(2026, 0, 1 + d, 9, 0, 0)); // 14:00 Tashkent each day
+    const { questions } = deckA.getDailyQuestions(dt);
+    assert.equal(questions.length, 10);
+    // Zero duplicates within a single day
+    assert.equal(new Set(questions.map((q) => q.id)).size, 10);
+
+    for (const q of questions) {
+      countsTotal.set(q.id, (countsTotal.get(q.id) || 0) + 1);
+      if (d < 14) {
+        countsCycle1.set(q.id, (countsCycle1.get(q.id) || 0) + 1);
+      }
+    }
+  }
+
+  // Every single one of the 134 questions MUST be used in the first 14 days (140 slots)
+  assert.equal(countsCycle1.size, 134, 'All 134 questions must be used before cycle completes');
+  // By day 28 (280 slots), every single question MUST have been reused (used >= 2 times)
+  for (const q of pool134) {
+    assert.ok(
+      (countsTotal.get(q.id) || 0) >= 2,
+      `Question ${q.id} should be reused in subsequent cycles (seen ${countsTotal.get(q.id) || 0} times)`
+    );
   }
 });
 
@@ -1395,7 +1477,8 @@ test('Mini App 45-min exam server: HMAC auth, hidden answer key, submit-all, lef
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /visibilitychange/);
-    assert.match(html, /watermarkLayer/);
+    assert.doesNotMatch(html, /watermarkLayer/);
+    assert.match(html, /13:00/);
     assert.match(html, /@media print/);
     assert.match(html, /disableVerticalSwipes/);
 
@@ -1419,6 +1502,33 @@ test('Mini App 45-min exam server: HMAC auth, hidden answer key, submit-all, lef
     assert.equal(startBody.exam.durationSeconds, 2700);
     assert.equal(startBody.exam.questions.length, 10);
     assert.equal(JSON.stringify(startBody.exam).includes('correctOffset'), false);
+
+    // 3b. A second student starting on the SAME exam day gets the EXACT SAME 10 questions!
+    const student2Tg = { id: 7302, username: 'miniapp_student_2', first_name: 'Xadicha' };
+    await app.storage.upsertUser(
+      student2Tg,
+      {
+        verified: true,
+        student_id: 'DEMO1001',
+        verified_full_name: 'QODIROVA XADICHA',
+        student_group: 'DEMO-23',
+        phone_number: '+998901234568'
+      },
+      currentTime
+    );
+    const validInitData2 = signMockInitData(student2Tg, token, authDateSec);
+    const startBody2 = await (
+      await fetch(`${baseUrl}/api/exam/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initData: validInitData2 })
+      })
+    ).json();
+    assert.deepEqual(
+      startBody.exam.questions.map((q) => q.id),
+      startBody2.exam.questions.map((q) => q.id),
+      'Two different students taking the exam on the same day must receive the exact same daily questions'
+    );
 
     // Find ground truth from server examManager for Q0 (correct) and Q1 (wrong)
     const activeServerExam = app.examManager.getActiveExam(7301);

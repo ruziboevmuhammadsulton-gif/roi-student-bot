@@ -5,6 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { isValidUzbekPhoneNumber } = require('./verifier');
+const { DEFAULT_RESET_HOUR, formatResetHour } = require('./storage');
 const { serializeExamForClient, formatTelegramExamSummary } = require('./examManager');
 
 const DEFAULT_HTML_PATH = path.join(__dirname, '..', 'public', 'exam.html');
@@ -109,9 +110,9 @@ function readJsonBody(req) {
   });
 }
 
-async function persistExamSubmission(storage, userId, progressItems, nowDate) {
+async function persistExamSubmission(storage, userId, progressItems, nowDate, opts = {}) {
   if (typeof storage.recordExamResults === 'function') {
-    return storage.recordExamResults(userId, progressItems, nowDate);
+    return storage.recordExamResults(userId, progressItems, nowDate, opts);
   }
   let updated = null;
   for (const item of progressItems) {
@@ -142,17 +143,24 @@ function createWebAppServer({
     return cachedHtml;
   }
 
+  const resetHour =
+    config.resetHour !== undefined ? config.resetHour : DEFAULT_RESET_HOUR;
+  const resetTimeLabel = formatResetHour(resetHour);
+
   async function finalizeAndPersist(userId, examId, answers, reason, nowDate) {
     const finalized = examManager.finalizeExam(userId, examId, answers, reason, nowDate);
     if (!finalized.ok) return finalized;
 
     let updatedUser = await storage.getUser(userId);
     if (!finalized.alreadySubmitted) {
-      updatedUser = await persistExamSubmission(storage, userId, finalized.progressItems, nowDate);
+      updatedUser = await persistExamSubmission(storage, userId, finalized.progressItems, nowDate, {
+        quotaDayKey: finalized.result.examDayKey
+      });
       if (typeof sendTelegramSummary === 'function') {
         const summaryText = formatTelegramExamSummary(finalized.result, updatedUser, {
           dailyLimit: config.dailyLimit,
-          resetTimezone: config.resetTimezone
+          resetTimezone: config.resetTimezone,
+          resetHour
         });
         await Promise.resolve()
           .then(() => sendTelegramSummary(userId, summaryText))
@@ -316,6 +324,8 @@ function createWebAppServer({
             dailyLimit: config.dailyLimit,
             remainingToday,
             resetTimezone: config.resetTimezone,
+            resetHour,
+            resetTimeLabel,
             examDurationSeconds: examManager.durationSeconds,
             activeExam: activeExam ? serializeExamForClient(activeExam, nowDate) : null,
             lastResult: autoExpiredResult || examManager.getLatestResult(check.tgUser.id)
@@ -356,7 +366,7 @@ function createWebAppServer({
           if (!existing && !check.storedUser.is_allowed && check.remainingToday <= 0) {
             return sendJson(res, 403, {
               ok: false,
-              error: `Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow at 00:00 ${config.resetTimezone}!`,
+              error: `Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). New daily questions open at ${resetTimeLabel} ${config.resetTimezone}!`,
               code: 'DAILY_LIMIT_REACHED'
             });
           }
@@ -460,6 +470,8 @@ function createWebAppServer({
             dailyLimit: config.dailyLimit,
             remainingToday: finalized.remainingToday,
             resetTimezone: config.resetTimezone,
+            resetHour,
+            resetTimeLabel,
             result: finalized.result
           });
         }

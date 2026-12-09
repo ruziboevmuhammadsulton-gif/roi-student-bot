@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -16,14 +17,16 @@ const {
 } = require('./src/verifier');
 const {
   DEFAULT_TIMEZONE,
+  DEFAULT_RESET_HOUR,
+  formatResetHour,
   isValidNumericUserId,
   createStorage
 } = require('./src/storage');
 const {
   ANSWER_CALLBACK_REGEX,
-  parseAnswerCallbackData,
   createSessionManager
 } = require('./src/quiz');
+const { createDailyQuestionDeck } = require('./src/dailyDeck');
 const {
   DEFAULT_EXAM_DURATION_SECONDS,
   createExamManager
@@ -87,6 +90,11 @@ function loadConfig(overrides = {}) {
   const dailyLimit = Math.max(1, Number.parseInt(dailyLimitRaw, 10) || 10);
   const examMinutesRaw = overrides.examDurationMinutes ?? process.env.EXAM_DURATION_MINUTES ?? '45';
   const examDurationMinutes = Math.max(1, Number.parseInt(examMinutesRaw, 10) || 45);
+  const resetHourRaw = overrides.resetHour ?? process.env.RESET_HOUR ?? String(DEFAULT_RESET_HOUR);
+  const parsedResetHour = Number.parseInt(resetHourRaw, 10);
+  const resetHour = Number.isInteger(parsedResetHour)
+    ? Math.max(0, Math.min(23, parsedResetHour))
+    : DEFAULT_RESET_HOUR;
   const portRaw = overrides.port ?? process.env.PORT ?? '3000';
   const port = Number.parseInt(portRaw, 10) || 3000;
   const rawWebAppUrl =
@@ -100,9 +108,16 @@ function loadConfig(overrides = {}) {
     process.env.AUTHORIZED_USER ??
     'creador_de_ley';
   const authorizedUsers = parseAdminUsernames(authorizedUserRaw);
+  const token = overrides.token ?? process.env.BOT_TOKEN ?? '';
+  const dailyDeckSeed =
+    overrides.dailyDeckSeed ??
+    process.env.DAILY_DECK_SEED ??
+    (token
+      ? crypto.createHmac('sha256', token).update('roi-chem-daily-deck-v1').digest('hex')
+      : 'roi-chem-daily-deck-v1');
 
   return {
-    token: overrides.token ?? process.env.BOT_TOKEN ?? '',
+    token,
     requiredChannel: overrides.requiredChannel ?? process.env.REQUIRED_CHANNEL ?? '@study_with_Roi',
     requiredChannelUrl:
       overrides.requiredChannelUrl ?? process.env.REQUIRED_CHANNEL_URL ?? 'https://t.me/study_with_Roi',
@@ -115,6 +130,8 @@ function loadConfig(overrides = {}) {
     webAppUrl: normalizeWebAppUrl(rawWebAppUrl),
     port,
     resetTimezone: overrides.resetTimezone ?? process.env.RESET_TIMEZONE ?? DEFAULT_TIMEZONE,
+    resetHour,
+    dailyDeckSeed,
     dataDir: overrides.dataDir ?? process.env.DATA_DIR ?? '',
     supabaseUrl: overrides.supabaseUrl ?? process.env.SUPABASE_URL ?? '',
     supabaseSecretKey:
@@ -170,7 +187,8 @@ function createBot(options = {}) {
     createStorage({
       usersFile: resolvedUsersFile,
       progressDir: resolvedProgressDir,
-      timeZone: config.resetTimezone
+      timeZone: config.resetTimezone,
+      resetHour: config.resetHour
     });
 
   const sessionManager = createSessionManager({
@@ -180,8 +198,19 @@ function createBot(options = {}) {
     idGenerator: options.idGenerator
   });
 
+  const dailyDeck =
+    options.dailyDeck ||
+    createDailyQuestionDeck({
+      questionPool,
+      dailyLimit: config.dailyLimit,
+      timeZone: config.resetTimezone,
+      resetHour: config.resetHour,
+      seed: config.dailyDeckSeed
+    });
+
   const examManager = createExamManager({
     questionPool,
+    dailyDeck,
     dailyLimit: config.dailyLimit,
     durationSeconds: config.examDurationSeconds,
     rng: options.rng,
@@ -252,11 +281,14 @@ function createBot(options = {}) {
     return true;
   }
 
+  const resetTimeLabel = formatResetHour(config.resetHour);
+
   async function loadDetailedStats() {
     const users = await storage.getUsers();
     return computeDetailedStats(users, {
       now: now(),
       timeZone: config.resetTimezone,
+      resetHour: config.resetHour,
       rosterTotal: studentsData.total_students
     });
   }
@@ -305,39 +337,6 @@ function createBot(options = {}) {
     return checkChannelSubscriptionById(ctx.from.id, storedUser, ctx.telegram);
   }
 
-  async function sendCurrentQuestion(ctx, session) {
-    const formatted = sessionManager.formatCurrentQuestion(session);
-    if (!formatted) return;
-
-    const inlineButtons = formatted.buttons.map((b) =>
-      Markup.button.callback(b.label, b.callbackData)
-    );
-
-    await ctx.reply(formatted.text, {
-      ...Markup.inlineKeyboard([inlineButtons]),
-      protect_content: true
-    });
-  }
-
-  async function sendQuizSummary(ctx, score, total, updatedUser) {
-    const percentage = total > 0 ? Math.round((score / total) * 100) : 0;
-    const remaining = updatedUser.is_allowed
-      ? 'Unlimited (Admin)'
-      : `${Math.max(0, config.dailyLimit - updatedUser.questions_today)}/${config.dailyLimit}`;
-
-    let praise = 'Keep practicing! 📚';
-    if (percentage === 100) praise = 'Excellent work! 🌟';
-    else if (percentage >= 70) praise = 'Good job! 👍';
-
-    const msg =
-      `🎉 Quiz Finished!\n\n` +
-      `Score: ${score}/${total} (${percentage}%) — ${praise}\n` +
-      `Remaining today: ${remaining} (resets 00:00 ${config.resetTimezone})\n\n` +
-      `Type /quiz for the ${config.examDurationMinutes}-min exam app, /practice for chat mode, or /profile to view your stats.`;
-
-    await ctx.reply(msg, { protect_content: true });
-  }
-
   // -------------------- USER COMMANDS --------------------
 
   bot.command('start', async (ctx) => {
@@ -351,15 +350,12 @@ function createBot(options = {}) {
 
     if (storedUser.verified) {
       regStates.delete(ctx.from.id);
-      const quizLine = config.webAppUrl
-        ? `/quiz — Open ${config.examDurationMinutes}-min Chemistry Exam App (all questions at once)\n/practice — Quick 1-by-1 chat quiz\n`
-        : `/quiz — Start a chemistry quiz\n/practice — Quick 1-by-1 chat quiz\n`;
       return ctx.reply(
         `🧪 Welcome back, ${storedUser.verified_full_name}!\n\n` +
           `Student ID: ${storedUser.student_id}\n` +
-          `Daily Limit: ${config.dailyLimit} questions/day (resets at 00:00 ${config.resetTimezone}).\n\n` +
+          `Daily Exam: ${config.dailyLimit} shared daily questions (${config.examDurationMinutes} min, resets daily at ${resetTimeLabel} ${config.resetTimezone}).\n\n` +
           `Commands:\n` +
-          quizLine +
+          `/quiz — Open ${config.examDurationMinutes}-min Chemistry Exam App\n` +
           `/profile — View your profile & daily quota` +
           adminHint,
         Markup.removeKeyboard()
@@ -369,7 +365,7 @@ function createBot(options = {}) {
     return startVerificationFlow(
       ctx,
       `🧪 Welcome to the Chemistry Exam Prep Bot!\n` +
-        `Access is restricted to verified students (Daily limit: ${config.dailyLimit} questions/day).\n` +
+        `Access is restricted to verified students (${config.dailyLimit} shared daily questions, resets at ${resetTimeLabel} ${config.resetTimezone}).\n` +
         `Let's complete a quick 3-step student verification.` +
         adminHint
     );
@@ -418,7 +414,7 @@ function createBot(options = {}) {
         (storedUser.is_allowed ? ' (Admin bypass)' : '')
     );
     lines.push(`Total Solved: ${totalSolved} (Correct: ${totalCorrect}, Accuracy: ${accuracy})`);
-    lines.push(`Daily Reset: 00:00 (${config.resetTimezone})`);
+    lines.push(`Daily Reset: ${resetTimeLabel} (${config.resetTimezone})`);
 
     return ctx.reply(lines.join('\n'));
   });
@@ -478,7 +474,7 @@ function createBot(options = {}) {
 
     if (!storedUser.is_allowed && remaining <= 0) {
       await ctx.reply(
-        `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow!`
+        `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). New daily questions open at ${resetTimeLabel} (${config.resetTimezone})!`
       );
       return { ok: false };
     }
@@ -486,51 +482,37 @@ function createBot(options = {}) {
     return { ok: true, storedUser, remaining };
   }
 
-  async function startChatQuiz(ctx, remaining) {
-    const quizCount = Math.min(config.dailyLimit, remaining);
-    const session = sessionManager.startSession(ctx.from.id, quizCount);
-    if (!session) {
-      return ctx.reply('⚠️ No questions are currently available.');
-    }
-
-    await ctx.reply(
-      `🧪 Starting Chemistry Quiz! (${session.questions.length} question${
-        session.questions.length === 1 ? '' : 's'
-      })`,
-      { protect_content: true }
-    );
-    return sendCurrentQuestion(ctx, session);
-  }
-
   bot.command('quiz', async (ctx) => {
     const gate = await validateQuizEligibility(ctx);
     if (!gate.ok) return;
 
-    if (config.webAppUrl) {
-      const qCount = Math.min(config.dailyLimit, gate.remaining);
+    if (!config.webAppUrl) {
       return ctx.reply(
-        `🧪 Chemistry Proctored Exam Ready!\n\n` +
-          `• Questions: ${qCount}\n` +
-          `• Time Limit: ${config.examDurationMinutes} minutes\n` +
-          `• Submit all answers together & see the full correct answer key at the end\n` +
-          `• 🚨 Leaving/switching out of the exam app automatically finishes & submits your exam\n\n` +
-          `Tap the button below to launch the exam app (or send /practice for quick 1-by-1 chat mode).`,
-        {
-          ...Markup.inlineKeyboard([
-            [Markup.button.webApp(`🧪 Open ${config.examDurationMinutes}-Min Exam App`, config.webAppUrl)]
-          ]),
-          protect_content: true
-        }
+        '⚠️ The Exam App URL is not configured right now. Please contact an administrator.'
       );
     }
 
-    return startChatQuiz(ctx, gate.remaining);
+    const qCount = Math.min(config.dailyLimit, gate.remaining);
+    return ctx.reply(
+      `🧪 Today's Chemistry Exam Ready!\n\n` +
+        `• Questions: ${qCount} (same daily set for all students; new questions daily at ${resetTimeLabel} ${config.resetTimezone})\n` +
+        `• Time Limit: ${config.examDurationMinutes} minutes\n` +
+        `• Submit all answers together & see the full correct answer key at the end\n` +
+        `• 🚨 Leaving/switching out of the exam app automatically finishes & submits your exam\n\n` +
+        `Tap the button below to open the Exam App.`,
+      {
+        ...Markup.inlineKeyboard([
+          [Markup.button.webApp(`🧪 Open ${config.examDurationMinutes}-Min Exam App`, config.webAppUrl)]
+        ]),
+        protect_content: true
+      }
+    );
   });
 
   bot.command('practice', async (ctx) => {
-    const gate = await validateQuizEligibility(ctx);
-    if (!gate.ok) return;
-    return startChatQuiz(ctx, gate.remaining);
+    return ctx.reply(
+      `🧪 All Chemistry exams are taken inside the ${config.examDurationMinutes}-minute Exam App.\nSend /quiz to open today's exam.`
+    );
   });
 
   // -------------------- ADMIN COMMANDS (CONFIDENTIAL, PRIVATE DM ONLY) --------------------
@@ -775,58 +757,11 @@ function createBot(options = {}) {
   });
 
   bot.action(ANSWER_CALLBACK_REGEX, async (ctx) => {
-    const userId = ctx.from.id;
-    const rawData = ctx.callbackQuery && ctx.callbackQuery.data ? ctx.callbackQuery.data : '';
-    const parsed = parseAnswerCallbackData(rawData);
-    if (!parsed) {
-      return ctx.answerCbQuery('Invalid answer action.');
-    }
-
-    await storage.upsertUser(ctx.from, {}, now());
-    const storedUser = await storage.syncDailyQuota(userId, now());
-
-    if (!storedUser.is_allowed && storedUser.questions_today >= config.dailyLimit) {
-      sessionManager.clearSession(userId);
-      await ctx.editMessageReplyMarkup(undefined).catch(() => {});
-      await ctx.answerCbQuery('Daily limit reached.');
-      return ctx.reply(
-        `🚫 Daily limit reached (${config.dailyLimit}/${config.dailyLimit}). Come back tomorrow!`
-      );
-    }
-
-    const res = sessionManager.submitAnswer(userId, parsed);
-    if (!res.ok) {
-      return ctx.answerCbQuery('This button is no longer active.');
-    }
-
-    // Clear inline buttons on the answered message so it cannot be tapped again
     await ctx.editMessageReplyMarkup(undefined).catch(() => {});
-
-    // Persist quota, totals, and per-user progress log
-    const updatedUser = await storage.recordAnswer(userId, res.isCorrect, now());
-    await storage.logProgress(userId, res.question.id, res.isCorrect, now());
-
-    const correctAnswerText = `${res.correctOption.label.toUpperCase()}) ${res.correctOption.text}`;
-    const chosenAnswerText = res.selectedOption
-      ? `${res.selectedOption.label.toUpperCase()}) ${res.selectedOption.text}`
-      : '';
-    const feedback = res.isCorrect
-      ? `✅ Correct!\nAnswer: ${correctAnswerText}`
-      : `❌ Incorrect.\nYour answer: ${chosenAnswerText}\n✅ Correct answer: ${correctAnswerText}`;
-
-    await ctx.reply(feedback, { protect_content: true });
-    await ctx.answerCbQuery();
-
-    const reachedCap = !updatedUser.is_allowed && updatedUser.questions_today >= config.dailyLimit;
-    if (res.finished || reachedCap) {
-      if (!res.finished) {
-        sessionManager.clearSession(userId);
-      }
-      return sendQuizSummary(ctx, res.score, res.total, updatedUser);
-    }
-
-    const activeSession = sessionManager.getSession(userId);
-    return sendCurrentQuestion(ctx, activeSession);
+    return ctx.answerCbQuery(
+      'ℹ️ Quizzes now open in the Exam App. Send /quiz to open it.',
+      { show_alert: true }
+    );
   });
 
   // -------------------- CONTACT & TEXT INPUT (VERIFICATION FLOW) --------------------
@@ -1019,6 +954,7 @@ function createBot(options = {}) {
     studentsData,
     questionPool,
     sessionManager,
+    dailyDeck,
     examManager,
     webApp,
     regStates,
@@ -1060,7 +996,8 @@ async function bootstrapBot(options = {}) {
       options.storage ||
       createSupabaseStorage({
         supabase,
-        timeZone: config.resetTimezone
+        timeZone: config.resetTimezone,
+        resetHour: config.resetHour
       });
 
     return createBot({
@@ -1088,7 +1025,7 @@ if (require.main === module) {
       bot
         .launch(() => {
           console.log(
-            `Student Chemistry Bot running [backend: ${backend}] (${studentsData.total_students} authorized students, ${questionPool.length} questions, daily limit ${config.dailyLimit}, exam ${config.examDurationMinutes}m, tz ${config.resetTimezone}).`
+            `Student Chemistry Bot running [backend: ${backend}] (${studentsData.total_students} authorized students, ${questionPool.length} questions, daily limit ${config.dailyLimit}, exam ${config.examDurationMinutes}m, reset ${formatResetHour(config.resetHour)} ${config.resetTimezone}).`
           );
         })
         .catch((err) => {

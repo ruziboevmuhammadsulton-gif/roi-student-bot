@@ -35,12 +35,12 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
      - Uses Damerau-Levenshtein edit distance to accept small spelling typos while rejecting single-word guesses, mismatched names, and cross-student spoofing.
   4. **1 Student ID per Telegram Account** lock (enforced at both application and PostgreSQL unique-index level).
 - **Channel Membership Gate:** Verifies membership in the required Telegram channel (`@study_with_Roi`) before starting quizzes.
-- **45-Minute Proctored Telegram Mini App Exam (`/quiz`) + Quick Chat Mode (`/practice`):**
-  - **Submit all questions at once** inside a mobile-first Telegram Mini App hosted directly on Railway with a strict **45-minute server-enforced timer**.
+- **App-Only 45-Minute Proctored Telegram Mini App Exam (`/quiz`):**
+  - **Shared Daily Question Set (resets daily at `13:00 Asia/Tashkent`):** Everyone gets the exact same randomly drawn 10 questions for the day. The deck cycles randomly through **100% of all questions in the pool** before reshuffling a fresh full cycle so every question gets reused.
+  - **Submit all questions at once** inside a clean mobile-first Telegram Mini App hosted directly on Railway with a strict **45-minute server-enforced timer** (no watermark).
   - **Auto-finish on leaving the app:** Switching apps, minimizing Telegram, or closing the Mini App automatically locks and submits the student's current answers (`left_app`).
-  - **Anti-copy & content protection:** Server-side answer keys (never sent to the client before submission), dynamic personal Student ID + Name watermark overlay, disabled text selection/copy/print/right-click, and `protect_content: true` on Telegram chat quiz messages.
-  - **Full Answer Review:** Displays the exact correct answer text for **every question** — even when the student answered correctly (both in the Mini App review screen and in `/practice` chat mode).
-  - Unbiased Fisher-Yates question sampling and `00:00 Asia/Tashkent` (`UTC+5`) daily quota reset.
+  - **Content protection:** Server-side answer keys (never sent to the client before submission), disabled text selection/copy/print/right-click, and `protect_content: true` on Telegram chat exam messages.
+  - **Full Answer Review:** Displays the exact correct answer text for **every question** — even when the student answered correctly (both in the Mini App review screen and the Telegram summary).
 - **Confidential Admin Analytics (Private DM Only):**
   - `/admin` — Admin console menu
   - `/stats` — Cohort overview, total answered/correct/wrong, overall accuracy, average solved & correct per active student, mean & median student accuracy, and top 5 performers
@@ -59,9 +59,10 @@ Supabase PostgreSQL (RLS Enabled, Public Access Revoked)
 .
 ├── bot.js                      # Main Telegraf bot & async Supabase/local bootstrap
 ├── public/
-│   └── exam.html               # Proctored 45-min Telegram Mini App UI (watermark + auto-finish)
+│   └── exam.html               # Proctored 45-min Telegram Mini App UI (auto-finish, no watermark)
 ├── src/
 │   ├── analytics.js            # Confidential admin cohort averages, rankings & CSV export
+│   ├── dailyDeck.js            # Deterministic shared daily question deck & full-pool cycling
 │   ├── examManager.js          # Server-side 45-min timed exam state & grading engine
 │   ├── webapp.js               # Telegram initData HMAC auth & HTTP Mini App API server
 │   ├── verifier.js             # Strict ID, +998 phone & fuzzy Cyrillic/Latin name matcher

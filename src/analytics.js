@@ -1,6 +1,6 @@
 'use strict';
 
-const { DEFAULT_TIMEZONE, getDateInTimezone } = require('./storage');
+const { DEFAULT_TIMEZONE, DEFAULT_RESET_HOUR, getDateInTimezone } = require('./storage');
 const { normalizeStudentId, normalizeNameTokens } = require('./verifier');
 
 const DEFAULT_PAGE_SIZE = 15;
@@ -80,8 +80,11 @@ function buildUserMetrics(users, today) {
 /**
  * Compute overall cohort statistics & averages across all bot users.
  */
-function computeDetailedStats(users, { now = new Date(), timeZone = DEFAULT_TIMEZONE, rosterTotal = 0 } = {}) {
-  const today = getDateInTimezone(now, timeZone);
+function computeDetailedStats(
+  users,
+  { now = new Date(), timeZone = DEFAULT_TIMEZONE, resetHour = DEFAULT_RESET_HOUR, rosterTotal = 0 } = {}
+) {
+  const today = getDateInTimezone(now, timeZone, resetHour);
   const ranked = buildUserMetrics(users, today);
 
   const totalUsers = ranked.length;
